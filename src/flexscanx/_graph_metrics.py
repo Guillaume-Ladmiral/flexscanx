@@ -30,7 +30,7 @@ from ._utils import (
 
 # ``FLEXSCANX_DISABLE_JIT=1`` forces the pure-Python paths even when numba is
 # installed.  CI sets it on its non-``jit`` matrix cells; until 2026-09 nothing
-# read it (FXA-161).
+# read it.
 _JIT_DISABLED_BY_ENV = os.environ.get("FLEXSCANX_DISABLE_JIT", "0").strip() in (
     "1",
     "true",
@@ -127,38 +127,24 @@ def _warn_numba_fallback() -> None:
 # Numba-accelerated boundary contrast inner loop
 # ---------------------------------------------------------------------------
 
-if _HAS_NUMBA:
 
-    @_nb.njit(cache=True)
-    def _bc_core(obs_a, exp_a, row_ptr_a, col_idx_a, mem_a, model_flag, p_gl):
-        n_edges = 0
-        max_edges = col_idx_a.shape[0] // 2
-        deltas = np.empty(max_edges, dtype=np.float64)
-        zvals = np.empty(max_edges, dtype=np.float64)
-        n_nodes = row_ptr_a.shape[0] - 1
-        for i in range(n_nodes):
-            start = row_ptr_a[i]
-            end = row_ptr_a[i + 1]
-            for pos in range(start, end):
-                j = col_idx_a[pos]
-                if i < j and mem_a[i] != mem_a[j]:
-                    ru = obs_a[i] / exp_a[i] if exp_a[i] > 0.0 else 0.0
-                    rv = obs_a[j] / exp_a[j] if exp_a[j] > 0.0 else 0.0
-                    delta = ru - rv
-                    vi = 1.0 / exp_a[i] if exp_a[i] > 0.0 else 0.0
-                    vj = 1.0 / exp_a[j] if exp_a[j] > 0.0 else 0.0
-                    if model_flag == 1:
-                        var = p_gl * (1.0 - p_gl) * (vi + vj)
-                    else:
-                        var = vi + vj
-                    z_val = delta / np.sqrt(var) if var > 0.0 else 0.0
-                    deltas[n_edges] = delta
-                    zvals[n_edges] = z_val
-                    n_edges += 1
-        return deltas[:n_edges], zvals[:n_edges]
+def _boundary_edges(row_ptr, col_idx, membership):
+    """Collect each cut edge once, oriented from its member to its non-member."""
+    inside = np.empty(len(col_idx) // 2, dtype=np.intp)
+    outside = np.empty_like(inside)
+    count = 0
+    for i in range(len(membership)):
+        if membership[i]:
+            for pos in range(row_ptr[i], row_ptr[i + 1]):
+                j = col_idx[pos]
+                if not membership[j]:
+                    inside[count] = i
+                    outside[count] = j
+                    count += 1
+    return inside[:count], outside[:count]
 
-else:
-    _bc_core = None  # type: ignore
+
+_bc_core = _nb.njit(cache=True)(_boundary_edges) if _HAS_NUMBA else None
 
 # ---------------------------------------------------------------------------
 # Shared validators
@@ -183,7 +169,12 @@ def _validate_graph_membership(
         raise ValueError(f"{name} must be a 1D array")
     if mem_raw.size != n_nodes:
         raise ValueError(f"{name} length must equal graph node count {n_nodes}, got {mem_raw.size}")
-    if mem_raw.dtype.kind not in "biu" or np.any((mem_raw != 0) & (mem_raw != 1)):
+    if mem_raw.dtype.kind not in "biu":
+        # Name the dtype: float 0.0/1.0 values hold only 0 and 1.
+        raise ValueError(
+            f"{name} must be an integer or boolean array of 0/1 values, got dtype {mem_raw.dtype}"
+        )
+    if np.any((mem_raw != 0) & (mem_raw != 1)):
         raise ValueError(f"{name} must contain only 0 or 1")
     return row_ptr_valid, col_idx_valid, mem_raw.astype(np.int8, copy=False)
 
@@ -264,8 +255,8 @@ def silhouette_graph(
             continue
         dist = _bfs_distances(row_ptr, col_idx, node)
         # a(i) averages over the OTHER |C|-1 members; dist[node] == 0, so the
-        # sum is unchanged but the divisor must exclude self (audit AUD-4:
-        # including the self-distance inflated every silhouette value).
+        # sum is unchanged but the divisor must exclude self (including the
+        # self-distance would inflate every silhouette value).
         intra = float(np.sum(dist[idx_in])) / float(len(idx_in) - 1)
         extra = float(np.mean(dist[idx_out]))
         if math.isinf(intra):
@@ -387,6 +378,14 @@ def boundary_contrast(
 ) -> dict[str, float]:
     """Compute descriptive boundary contrast metrics across the cut.
 
+    Every adjacency edge that joins a cluster member (non-zero *membership*) to a
+    non-member contributes one difference of observed/expected ratios, oriented
+    **inside minus outside**: positive where the cluster's rate exceeds its
+    neighbour's, negative where it is lower, and unchanged by any relabelling of
+    the areas. ``mean_delta`` and ``mean_z`` are therefore signed contrasts
+    (positive for a HOT-like cluster, negative for a COLD-like one); the
+    ``z`` values divide each difference by its null standard deviation.
+
     Parameters
     ----------
     observed : sequence of int
@@ -404,62 +403,42 @@ def boundary_contrast(
     -------
     dict
         Keys: ``'n_edges'``, ``'mean_delta'``, ``'std_delta'``, ``'mean_z'``, ``'std_z'``.
+
+    Notes
+    -----
+    Unlike ``scan``, which rejects them, POISSON *expected* values of zero are
+    accepted here. An area with expected 0 is given ratio 0 (whatever its observed
+    count) and adds no variance term; an edge whose variance is 0 gets ``z = 0``.
     """
     row_ptr, col_idx, mem = _validate_graph_membership(row_ptr, col_idx, membership)
     obs, exp, model_u = _validate_observed_expected_lengths(observed, expected, len(mem), model)
-    p_glob = float(obs.sum()) / float(exp.sum()) if float(exp.sum()) > 0 else 0.0
-    p_glob = max(0.0, min(1.0, p_glob))
-
-    if _bc_core is not None:
-        d_arr, z_arr = _bc_core(
-            obs,
-            exp,
-            np.asarray(row_ptr, dtype=np.int64),
-            np.asarray(col_idx, dtype=np.int64),
-            np.asarray(mem, dtype=np.int64),
-            1 if model_u == "BINOMIAL" else 0,
-            float(p_glob),
-        )
-        n_edges = len(d_arr)
-        if n_edges == 0:
-            return {"n_edges": 0, "mean_delta": 0.0, "std_delta": 0.0, "mean_z": 0.0, "std_z": 0.0}
-        return {
-            "n_edges": int(n_edges),
-            "mean_delta": float(d_arr.mean()),
-            "std_delta": float(d_arr.std(ddof=1)) if n_edges > 1 else 0.0,
-            "mean_z": float(z_arr.mean()),
-            "std_z": float(z_arr.std(ddof=1)) if n_edges > 1 else 0.0,
-        }
-
-    _warn_numba_fallback()
-
-    deltas: list[float] = []
-    zvals: list[float] = []
-    for i in range(len(row_ptr) - 1):
-        start, end = row_ptr[i], row_ptr[i + 1]
-        for pos in range(start, end):
-            j = col_idx[pos]
-            if i < j and mem[i] != mem[j]:
-                ratio_i = obs[i] / exp[i] if exp[i] > 0.0 else 0.0
-                ratio_j = obs[j] / exp[j] if exp[j] > 0.0 else 0.0
-                delta = ratio_i - ratio_j
-                deltas.append(delta)
-                vi = 1.0 / exp[i] if exp[i] > 0.0 else 0.0
-                vj = 1.0 / exp[j] if exp[j] > 0.0 else 0.0
-                var = p_glob * (1.0 - p_glob) * (vi + vj) if model_u == "BINOMIAL" else vi + vj
-                zvals.append(delta / math.sqrt(var) if var > 0.0 else 0.0)
-
-    if not deltas:
+    if _bc_core is None:
+        _warn_numba_fallback()
+    kernel = _bc_core if _bc_core is not None else _boundary_edges
+    inside, outside = kernel(
+        np.asarray(row_ptr, dtype=np.intp), np.asarray(col_idx, dtype=np.intp), mem
+    )
+    n_edges = len(inside)
+    if not n_edges:
         return {"n_edges": 0, "mean_delta": 0.0, "std_delta": 0.0, "mean_z": 0.0, "std_z": 0.0}
 
-    d_arr = np.asarray(deltas, dtype=float)
-    z_arr = np.asarray(zvals, dtype=float)
+    # A difference of rates can be finite even if either rate by itself
+    # exceeds the float64 range. Keep the rates, variance and reductions wide.
+    exposure = exp.astype(np.longdouble)
+    inverse = np.divide(1, exposure, where=exposure > 0, out=np.zeros_like(exposure))
+    rate = obs * inverse
+    delta = rate[inside] - rate[outside]
+    variance = inverse[inside] + inverse[outside]
+    if model_u == "BINOMIAL":
+        p = obs.sum() / exposure.sum()
+        variance *= p * (1 - p)
+    z = np.divide(delta, np.sqrt(variance), where=variance > 0, out=np.zeros_like(delta))
     return {
-        "n_edges": int(len(d_arr)),
-        "mean_delta": float(d_arr.mean()),
-        "std_delta": float(d_arr.std(ddof=1)) if len(d_arr) > 1 else 0.0,
-        "mean_z": float(z_arr.mean()),
-        "std_z": float(z_arr.std(ddof=1)) if len(z_arr) > 1 else 0.0,
+        "n_edges": n_edges,
+        "mean_delta": float(delta.mean()),
+        "std_delta": float((delta - delta[0]).std(ddof=1)) if n_edges > 1 else 0.0,
+        "mean_z": float(z.mean()),
+        "std_z": float((z - z[0]).std(ddof=1)) if n_edges > 1 else 0.0,
     }
 
 
@@ -490,6 +469,12 @@ def morans_I_within(
     -------
     float
         Moran's I statistic, or ``nan`` when undefined.
+
+    Notes
+    -----
+    Unlike ``scan``, which rejects them, POISSON *expected* values of zero are
+    accepted here. An area whose null variance is 0 (POISSON expected 0, or a
+    BINOMIAL population of 0) is given residual 0, whatever its observed count.
     """
     row_ptr, col_idx, mem = _validate_graph_membership(row_ptr, col_idx, membership)
     idx_in = np.where(mem == 1)[0]
@@ -497,7 +482,7 @@ def morans_I_within(
         return float("nan")
 
     obs, exp, model_u = _validate_observed_expected_lengths(observed, expected, len(mem), model)
-    resid = np.zeros_like(obs, dtype=float)
+    resid = np.zeros_like(obs, dtype=np.longdouble)
     if model_u == "BINOMIAL":
         p_glob = float(obs.sum()) / float(exp.sum()) if float(exp.sum()) > 0 else 0.0
         p_glob = max(0.0, min(1.0, p_glob))
@@ -507,10 +492,15 @@ def morans_I_within(
         resid[mask] = (obs[mask] - mu[mask]) / np.sqrt(var[mask])
     else:
         mask = exp > 0
-        resid[mask] = (obs[mask] - exp[mask]) / np.sqrt(exp[mask])
+        root = np.sqrt(exp.astype(np.longdouble))
+        standardized = np.divide(obs, root, where=mask, out=np.zeros_like(root))
+        # Shift the two residual terms separately; a large common expected
+        # count can otherwise round away the whole observed-count contrast.
+        ref = idx_in[0]
+        resid = (standardized - standardized[ref]) - (root - root[ref])
 
     resid_in = resid[idx_in]
-    xbar = float(np.mean(resid_in)) if resid_in.size > 0 else 0.0
+    xbar = np.mean(resid_in)
     numerator = 0.0
     weights = 0.0
     for u in idx_in:
@@ -522,11 +512,11 @@ def morans_I_within(
             numerator += (resid[u] - xbar) * (resid[v] - xbar)
             weights += 1.0
 
-    denominator = float(np.sum((resid_in - xbar) ** 2))
+    denominator = np.sum((resid_in - xbar) ** 2)
     n_nodes = float(idx_in.size)
     if denominator <= 0 or weights <= 0 or n_nodes <= 1:
         return float("nan")
-    return (n_nodes / weights) * (numerator / denominator)
+    return float((n_nodes / weights) * (numerator / denominator))
 
 
 def conductance(row_ptr: Sequence[int], col_idx: Sequence[int], membership: Sequence[int]) -> float:

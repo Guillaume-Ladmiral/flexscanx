@@ -209,3 +209,11 @@ def test_default_colormap_cascade_reaches_tab20_after_okabe_ito(monkeypatch) -> 
     cmaps = _ensure_cmaps(8, palette=None)
 
     assert tuple(cmaps[0](1.0)) != tuple(cmaps[7](1.0))
+    # Which colours (IA-35, tests B F10: only "first differs from eighth" was
+    # checked).  The seven Okabe-Ito colours (black excluded) come first; the
+    # eighth comes from tab20 resampled to 8 entries, whose last entry is tab20's
+    # last colour #9edae5.
+    from matplotlib.colors import to_hex
+
+    okabe_ito = ["#e69f00", "#56b4e9", "#009e73", "#f0e442", "#0072b2", "#d55e00", "#cc79a7"]
+    assert [to_hex(c(1.0)) for c in cmaps] == okabe_ito + ["#9edae5"]

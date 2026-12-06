@@ -13,6 +13,8 @@ def test_export_cluster_report_png(tmp_path):
     out = tmp_path / "report.png"
     export_cluster_report(gdf, res, id_col="id", path=str(out), cols=2, max_clusters=3)
     assert out.exists() and out.stat().st_size > 0
+    # A real PNG image, not just a non-empty file (IA-35, tests B F17).
+    assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
 
 def test_export_cluster_report_both_pdf(tmp_path):
@@ -25,6 +27,8 @@ def test_export_cluster_report_both_pdf(tmp_path):
     out = tmp_path / "report.pdf"
     export_cluster_report(gdf, res_both, id_col="id", path=str(out), cols=2, max_clusters=2)
     assert out.exists() and out.stat().st_size > 0
+    data = out.read_bytes()
+    assert data[:5] == b"%PDF-" and b"%%EOF" in data[-1024:]  # a complete PDF
 
 
 def test_export_cluster_report_html_escapes_title(tmp_path):

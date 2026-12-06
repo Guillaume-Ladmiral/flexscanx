@@ -369,20 +369,32 @@ class TestRantypeValidation:
         assert result is not None
 
     def test_binomial_defaults_rantype_to_binomial(self, simple_lattice):
-        """BINOMIAL model should pick the BINOMIAL null when rantype is omitted."""
+        """BINOMIAL model should pick the BINOMIAL null when rantype is omitted.
+
+        IA-35 (tests B F4): the body ran with simcount=0 and checked only that a
+        result existed; it now checks the recorded null and that the default
+        reproduces an explicit rantype="BINOMIAL" run's Monte Carlo rank.
+        """
         coords, adjacency, N = simple_lattice
         observed = np.ones(N, dtype=int)
         population = np.array([10, 20, 30, 40, 50, 60, 70, 80, 90], dtype=int)
 
-        result = flx.scan(
-            coords=coords,
-            adjacency=adjacency,
-            observed=observed,
-            population=population,
-            model="BINOMIAL",
-            simcount=0,
-        )
-        assert result is not None
+        def run(**extra):
+            return flx.scan(
+                coords=coords,
+                adjacency=adjacency,
+                observed=observed,
+                population=population,
+                model="BINOMIAL",
+                simcount=99,
+                seed=3,
+                **extra,
+            )
+
+        default, explicit = run(), run(rantype="BINOMIAL")
+        assert default["scan_settings"]["rantype"] == "BINOMIAL"
+        assert 1 < default["rank"] < 100
+        assert (default["rank"], default["pval"]) == (explicit["rank"], explicit["pval"])
 
 
 class TestLengthMismatch:

@@ -46,8 +46,14 @@ def _load_manhattan():
                 rec["geometry"] = shape(feat["geometry"]) if feat.get("geometry") else None
                 records.append(rec)
         df = pd.DataFrame.from_records(records)
-    x = np.asarray(df["LONGITUDE"], dtype=float)
-    y = np.asarray(df["LATITUDE"], dtype=float)
+    # Longitude/latitude in degrees (EPSG:4269); the scan's neighbour search is
+    # Euclidean, so project to UTM zone 18N metres first (IA-36, R39).
+    from pyproj import Transformer
+
+    to_utm18n = Transformer.from_crs("EPSG:4269", "EPSG:32618", always_xy=True)
+    x, y = to_utm18n.transform(
+        np.asarray(df["LONGITUDE"], dtype=float), np.asarray(df["LATITUDE"], dtype=float)
+    )
     coords = np.column_stack([x, y])
     observed = np.asarray(df["OBREAST"], dtype=int)
     expected = np.asarray(df["EBREAST"], dtype=float)
@@ -56,6 +62,16 @@ def _load_manhattan():
     # exclude it explicitly instead of silently asking scan() to divide by it.
     valid = np.isfinite(expected) & (expected > 0.0)
     return coords[valid], observed[valid], expected[valid]
+
+
+def test_manhattan_coordinates_are_projected_metres_in_both_loaders():
+    """IA-36 (R39): both loaders scanned raw degrees; they now agree in UTM 18N metres."""
+    coords, _, _ = _load_manhattan()
+    assert 5.7e5 < coords[:, 0].min() < coords[:, 0].max() < 6.0e5  # easting
+    assert 4.50e6 < coords[:, 1].min() < coords[:, 1].max() < 4.53e6  # northing
+    namespace = runpy.run_path(str(ROOT / "scripts" / "test_manhattan_scan.py"))
+    driver_coords, _, _ = namespace["load_data"]()
+    np.testing.assert_array_equal(driver_coords, coords)
 
 
 def test_manhattan_smoke_preprocessing_enforces_positive_exposure():
@@ -93,10 +109,11 @@ def test_mc_pvalues_present(method):
         n_jobs_centers=1,
     )
     assert isinstance(res, dict)
-    # Core uses key 'pval' (with optional alias 'pvalue'). Accept either.
-    p = res.get("pval", res.get("pvalue"))
-    assert p is not None
-    assert 0.0 <= float(p) <= 1.0
+    # The result key is 'pval'; no 'pvalue' alias exists (IA-35, FX-27).
+    p = res["pval"]
+    assert "pvalue" not in res
+    assert 0.0 < float(p) <= 1.0
+    assert float(p) == pytest.approx(int(res["rank"]) / (int(res["scan_settings"]["simcount"]) + 1))
 
 
 def test_both_parallel_structure():
@@ -155,5 +172,5 @@ def test_scheduler_backends_equal_results(method):
         scheduler_backend="WORK_STEAL",
     )
     assert isinstance(res_a, dict) and isinstance(res_w, dict)
-    assert res_a.get("stats") == res_w.get("stats")
-    assert list(res_a.get("area", []) or []) == list(res_w.get("area", []) or [])
+    assert res_a["stats"] == res_w["stats"]  # no `.get` defaults (IA-35, tests B F17)
+    assert list(res_a["area"]) == list(res_w["area"])

@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import flexscanx._core as core
 
@@ -20,8 +21,12 @@ def test_flexible_cold_restricted_toy():
         "clustertype": "COLD",
     }
     res = core.ScanSlice(h, observed, expected, settings)
-    assert "area" in res and isinstance(res["area"], list)
-    assert res["stats"] >= 0.0
+    # Exact answer (IA-35, tests A F10: only "stats >= 0" was checked).  Total 6
+    # cases over expected 20, so each area's null mean is 1.5.  Area 1 (0 cases)
+    # passes the cold gate (lower mid-p 0.5*exp(-1.5) = 0.11 < 0.2); area 2 does not
+    # (exp(-1.5)*(1 + 0.75) = 0.39).  LLR({1}) = 6*ln(6/4.5).
+    assert res["area"] == [1]
+    assert res["stats"] == pytest.approx(6.0 * np.log(6.0 / 4.5), rel=1e-12)
 
 
 def test_circular_hot_restricted_prefixes():

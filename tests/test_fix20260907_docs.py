@@ -202,8 +202,15 @@ def test_reference_states_that_the_alias_sampler_changes_the_null_sample() -> No
     assert len(alias_bullets) == 2, alias_bullets
     for bullet in alias_bullets:
         assert "different" in bullet and "Monte Carlo error" in bullet, bullet
-    tips = reference[reference.index("FLEXSCANX_MC_ALIAS") :]
-    assert "mc_alias_env_override" in tips.splitlines()[0]
+    # The performance tip that names the environment switch also names the
+    # provenance flag.  (It used to be the first mention of the switch; the
+    # calibration section now mentions it too, IA-25.)
+    tip_lines = [
+        line
+        for line in reference.splitlines()
+        if "FLEXSCANX_MC_ALIAS" in line and line.lstrip().startswith("- ")
+    ]
+    assert tip_lines and all("mc_alias_env_override" in line for line in tip_lines), tip_lines
     advanced_line = next(line for line in advanced.splitlines() if "mc_use_alias=True" in line)
     assert "Monte Carlo error" in advanced_line and "mc_alias_env_override" in advanced_line
 

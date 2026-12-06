@@ -82,6 +82,10 @@ def plot_consensus_frequency(
         ``1..N``; if *freq* is not one finite value in ``[0, 1]`` per row.
     """
     dpi = validate_integer_parameter(dpi, "dpi", minimum=1)
+    # Booleans would pass float() as 1.0/0.0; reject them as plotting.py does.
+    for name, value in (("linewidth", linewidth), ("vmin", vmin), ("vmax", vmax)):
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name} must be a real number, got {value!r}")
     try:
         linewidth_f = float(linewidth)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -157,7 +161,7 @@ def plot_consensus_frequency(
     # converted like the other geospatial helpers (integers or their decimal
     # string form; anything else is reported by column, row and value), and a
     # column that matches no area ID is an error rather than an all-"missing"
-    # map (FXA-194).  Rows whose ID is outside 1..N keep the missing colour.
+    # map.  Rows whose ID is outside 1..N keep the missing colour.
     freq_series = consensus_to_series(freq_values)
     area_ids = _integer_area_ids(gdf, id_col)
     if not any(area_id in freq_series.index for area_id in area_ids):

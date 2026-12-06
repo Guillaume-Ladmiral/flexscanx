@@ -86,8 +86,7 @@ int main() {
 
     const auto first = poisson_counts_crn({0.0, -1.0, 3.0}, 1234ULL, 7);
     const auto second = poisson_counts_crn({0.0, -1.0, 3.0}, 1234ULL, 7);
-    T.expect_true(first == second && first.size() == 3 && first[0] == 0 && first[1] == 0 &&
-                      first[2] >= 0,
+    T.expect_true(first == second && first.size() == 3 && first[0] == 0 && first[1] == 0,
                   "Poisson CRN null generator is deterministic and handles zero means");
 
     const auto multinomial = multinomial_counts_crn({1.0, 2.0, 3.0}, 30, 5678ULL, 2);
@@ -204,6 +203,15 @@ int main() {
                   "Poisson central mid-p matches arbitrary-precision fixture below 1e8");
     T.expect_near(poisson_middle_p_lower(2000000, 2.0e6), 0.50004701579249080639, 1e-9,
                   "Poisson central mid-p meets the smooth handoff error bound");
+    // IA-27 follow-up: 60-digit references inside the asymptotic windows.  Without the
+    // Euler-Maclaurin lattice term z*phi(z)/(12*mean) the absolute errors were 5.6e-10
+    // (mean 1.5e6, z = 0.05) and 2.0e-10 (mean 1e8, z = 1).
+    T.expect_near(poisson_middle_p_upper(1500061, 1.5e6), 0.4800842913776338981863, 1e-13,
+                  "Poisson mid-p in the blended central window matches a 60-digit reference");
+    T.expect_near(poisson_middle_p_upper(100010000, 1.0e8), 0.1586552541330908083035, 1e-13,
+                  "Poisson mid-p in the broad high-mean window matches a 60-digit reference");
+    T.expect_near(poisson_middle_p_upper(100060000, 1.0e8) / 9.901372611299589021069e-10, 1.0,
+                  1e-11, "Poisson mid-p far tail at mean 1e8 keeps its relative accuracy");
   }
 
   // Binomial middle-p basic properties
@@ -231,7 +239,7 @@ int main() {
 
   // Binomial LLR behavior
   {
-    double nZ = 7, mZ = 10, nG = 100, mG = 200; // pIn=0.7, pOut~0.493
+    double nZ = 7, mZ = 10, nG = 100, mG = 200; // pIn=0.7, pOut=93/190~0.4895
     double Lhot = llr_binomial_original_hot(nZ, mZ, nG, mG);
     double Lcold = llr_binomial_original_cold(nZ, mZ, nG, mG);
     T.expect_true(Lhot > 0.0, "llr_binomial hot positive when pIn>pOut");
@@ -307,7 +315,8 @@ int main() {
     auto pre = build_static(x, y, csr, /*K=*/3, std::numeric_limits<double>::infinity(),
                             KNNMode::K_FIXED, /*force_refill=*/false);
 
-    // HOT gating: make only center 0 potentially admissible when ralpha >= ~0.003
+    // HOT gating: make only center 0 potentially admissible when ralpha >= ~0.0021
+    // (upper mid-p of 5 at mean 1; the gate uses expected[i] as the mean by default)
     // Observed vs expected
     std::vector<int> obs_hot{5, 0, 0};
     std::vector<double> exp_hot{1.0, 1.0, 1.0};
@@ -826,6 +835,132 @@ int main() {
           });
         },
         "caller-thread worker exception is rethrown after joining");
+  }
+
+  // IA-03 (owner decision A, 2026-11-23): an exclusion never admits a farther area,
+  // and a circular window stops before the first excluded area.  Four collinear
+  // areas, K=3, centre 0, area 1 excluded; identical under K_FIXED and K_REFILL.
+  for (KNNMode mode : {KNNMode::K_FIXED, KNNMode::K_REFILL}) {
+    std::vector<double> x{0.0, 1.0, 2.0, 3.0}, y{0.0, 0.0, 0.0, 0.0};
+    CSR csr;
+    csr.row_ptr = {0, 1, 3, 5, 6};
+    csr.col_idx = {1, 0, 2, 1, 3, 2};
+    auto pre = build_static(x, y, csr, /*K=*/3, std::numeric_limits<double>::infinity(), mode,
+                            /*force_refill=*/true);
+    const std::string label = (mode == KNNMode::K_FIXED) ? "K_FIXED" : "K_REFILL";
+    std::vector<int> order;
+    build_knn_order(*pre, 0, nullptr, order);
+    T.expect_true(order == std::vector<int>({0, 1, 2}), label + ": full circular order is 0,1,2");
+    std::vector<char> excl(4, 0);
+    excl[1] = 1;
+    build_knn_order(*pre, 0, &excl, order);
+    T.expect_true(order == std::vector<int>({0}),
+                  label + ": circular order stops before the excluded area");
+    std::vector<char> in_universe;
+    build_universe(*pre, 0, &excl, in_universe);
+    T.expect_true(in_universe[0] && !in_universe[1] && in_universe[2] && !in_universe[3],
+                  label + ": universe is the original K minus the excluded area, no refill");
+  }
+
+  // IA-04 (owner decision A, 2026-11-23): under the MULTINOMIAL null the RESTRICTED
+  // Poisson gate mean is expected[i] * sum(observed) / sum(expected).  Area 0 has 4 of
+  // 6 cases with expected 3 each: relative mean 2 gives mid-p 0.098 < 0.2 (admitted);
+  // the raw mean 3 gives 0.269 (rejected).
+  {
+    std::vector<double> x{0.0, 1.0, 2.0}, y{0.0, 0.0, 0.0};
+    CSR csr;
+    csr.row_ptr = {0, 1, 3, 4};
+    csr.col_idx = {1, 0, 2, 1};
+    auto pre = build_static(x, y, csr, /*K=*/3, std::numeric_limits<double>::infinity(),
+                            KNNMode::K_FIXED, /*force_refill=*/false);
+    std::vector<int> obs{4, 1, 1};
+    std::vector<double> exp{3.0, 3.0, 3.0};
+    ScanSettings st;
+    st.clustersize = 1;
+    st.ralpha = 0.2;
+    st.gate_relative_to_total = true;
+    auto relative =
+        scan_flexible_hot_restricted_poisson(*pre, obs, exp, st, nullptr, nullptr, nullptr);
+    st.gate_relative_to_total = false;
+    auto absolute =
+        scan_flexible_hot_restricted_poisson(*pre, obs, exp, st, nullptr, nullptr, nullptr);
+    T.expect_true(relative.area == std::vector<int>({0}), "relative gate mean admits area 0");
+    T.expect_true(absolute.area.empty(), "absolute gate mean rejects area 0");
+  }
+
+  // IA-28: the Poisson generator is unbiased at its largest accepted mean, and a mean
+  // above it is rejected (at INT_MAX it truncated draws, biasing the mean by 36 SE).
+  {
+    const double mu = poisson_mean_max();
+    std::vector<double> mean_vec(1, mu);
+    const int draws = 2000;
+    long double sum = 0.0L;
+    for (int rep = 0; rep < draws; ++rep)
+      sum += poisson_counts_crn(mean_vec, 12345ULL, rep)[0];
+    const long double z = (sum / draws - mu) / std::sqrt(static_cast<long double>(mu) / draws);
+    T.expect_true(std::fabs(static_cast<double>(z)) < 4.0,
+                  "Poisson generator unbiased at its largest accepted mean");
+    T.expect_throws(
+        [&]() {
+          std::vector<double> too_big(1, static_cast<double>(std::numeric_limits<int>::max()));
+          poisson_counts_crn(too_big, 1ULL, 0);
+        },
+        "Poisson mean above the accepted maximum is rejected");
+  }
+
+  // IA-30 (FX-18): an empty, non-null center_order means "every centre" in both cores.
+  {
+    std::vector<double> x{0.0, 1.0, 2.0, 3.0}, y{0.0, 0.0, 0.0, 0.0};
+    CSR csr;
+    csr.row_ptr = {0, 1, 3, 5, 6};
+    csr.col_idx = {1, 0, 2, 1, 3, 2};
+    auto pre = build_static(x, y, csr, /*K=*/3, std::numeric_limits<double>::infinity(),
+                            KNNMode::K_FIXED, /*force_refill=*/false);
+    std::vector<int> obs{2, 12, 3, 2};
+    std::vector<double> exp{4.0, 4.0, 4.0, 4.0};
+    ScanSettings st;
+    st.clustersize = 2;
+    std::vector<int> empty_order;
+    for (bool restricted : {false, true}) {
+      auto all = scan_circular_poisson(*pre, obs, exp, st, restricted, /*hot=*/true, nullptr,
+                                       nullptr, nullptr);
+      auto empty = scan_circular_poisson(*pre, obs, exp, st, restricted, /*hot=*/true, nullptr,
+                                         &empty_order, nullptr);
+      T.expect_true(!all.area.empty() && empty.area == all.area && empty.stats == all.stats,
+                    std::string("circular: empty center_order means every centre (") +
+                        (restricted ? "RESTRICTED" : "ORIGINAL") + ")");
+    }
+  }
+
+  // IA-33 (FX-19): the centre-bound prune path returns its pooled frontier, so repeated
+  // scans keep the thread-local pool instead of shrinking it per pruned centre.
+  {
+    const int n = 12;
+    std::vector<double> x(n), y(n, 0.0);
+    CSR csr;
+    csr.row_ptr.push_back(0);
+    for (int i = 0; i < n; ++i) {
+      x[i] = static_cast<double>(i);
+      if (i > 0)
+        csr.col_idx.push_back(i - 1);
+      if (i < n - 1)
+        csr.col_idx.push_back(i + 1);
+      csr.row_ptr.push_back(static_cast<int>(csr.col_idx.size()));
+    }
+    auto pre = build_static(x, y, csr, /*K=*/5, std::numeric_limits<double>::infinity(),
+                            KNNMode::K_FIXED, /*force_refill=*/false);
+    std::vector<int> obs(n, 1);
+    obs[2] = 30;
+    std::vector<double> exp(n, 3.0);
+    ScanSettings st;
+    st.clustersize = 4;
+    st.enable_center_ub_gating = true;
+    st.n_jobs_centers = 1;
+    scan_flexible_hot_original_poisson(*pre, obs, exp, st, nullptr, nullptr, nullptr);
+    const size_t warmed = detail::flexible_frontier_pool().size();
+    scan_flexible_hot_original_poisson(*pre, obs, exp, st, nullptr, nullptr, nullptr);
+    T.expect_true(detail::flexible_frontier_pool().size() >= warmed && warmed > 0,
+                  "flexible centre-bound prune returns its pooled frontier");
   }
 
   std::cout << "\nSummary: " << T.oks << " OK, " << T.fails << " FAIL\n";

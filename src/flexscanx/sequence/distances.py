@@ -106,6 +106,17 @@ def seq_dist_hamming(
         if weights.sum() <= 0:
             raise ValueError("sum of weights must be positive")
         w = weights
+        if not np.isfinite(w.sum()):
+            # Finite weights whose sum overflows (e.g. 1e308 each) would turn a
+            # normalised distance into 0.  The normalised distance depends
+            # only on weight ratios, so rescale by the largest weight; a raw
+            # distance this large cannot be represented.
+            if not norm:
+                raise ValueError(
+                    "weights are so large that their weighted mismatch sum would overflow; "
+                    "rescale them or use norm=True"
+                )
+            w = w / w.max()
     else:
         w = np.ones(T, dtype=np.float64)
 
@@ -196,11 +207,24 @@ def seq_dist_matrix_info(D: np.ndarray) -> dict:
     if len(distances) == 0:
         return {"n": N, "mean": 0.0, "std": 0.0, "min": 0.0, "max": 0.0, "median": 0.0}
 
+    largest = float(np.max(distances))
+    smallest = float(np.min(distances))
+    span = largest - smallest
+    # Remove the common offset before computing variance: even adjacent large
+    # representable distances then retain their separation in normalized units.
+    mean = largest * float(np.mean(distances / largest)) if largest else 0.0
+    std = span * float(np.std((distances - smallest) / span)) if span else 0.0
+
+    mid = len(distances) // 2
+    lo = (len(distances) - 1) // 2
+    ordered = np.partition(distances, (lo, mid))
+    a, b = float(ordered[lo]), float(ordered[mid])
+    median = (a + b) / 2 if b <= np.finfo(np.float64).max / 2 else a / 2 + b / 2
     return {
         "n": N,
-        "mean": float(np.mean(distances)),
-        "std": float(np.std(distances)),
+        "mean": mean,
+        "std": std,
         "min": float(np.min(distances[distances > 0])) if np.any(distances > 0) else 0.0,
-        "max": float(np.max(distances)),
-        "median": float(np.median(distances)),
+        "max": largest,
+        "median": median,
     }

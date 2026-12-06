@@ -32,11 +32,10 @@ scan_circular_core(const Precompute &pre, const std::vector<int> &observed,
                    const std::vector<char> *excluded, const std::vector<int> *center_order,
                    const GatingCache *gating) {
   const int N = pre.N;
-  double nG = 0.0, mG = 0.0;
-  for (int i = 0; i < N; ++i) {
-    nG += observed[i];
-    mG += denom[i];
-  }
+  using Exposure = std::conditional_t<std::is_same_v<Traits, PoissonTraits>, long double, double>;
+  const double nG = std::accumulate(observed.begin(), observed.end(), 0.0);
+  const auto total = scan_exposure_total<Traits>(denom);
+  const Exposure mG = static_cast<Exposure>(total);
   // Precompute baseline once — avoids recomputing nG*log(nG/mG) at every KNN prefix.
   const double baseline = Traits::compute_baseline(nG, mG);
 
@@ -76,15 +75,12 @@ scan_circular_core(const Precompute &pre, const std::vector<int> &observed,
     }
     dbg.centers_scanned.fetch_add(1, std::memory_order_relaxed);
 
-    double nZ = 0.0, mZ = 0.0;
-    // Build ordered neighbor sequence, optionally refilling excluded entries
+    double nZ = 0;
+    Exposure mZ = 0;
+    // Ordered neighbour sequence: the centre's K nearest areas, stopping before the
+    // first excluded (detected) area (see build_knn_order)
     static thread_local std::vector<int> order;
-    static thread_local std::vector<double> order_dist2;
-    order.clear();
-    order_dist2.clear();
-    order.reserve(pre.K);
-    order_dist2.reserve(pre.K);
-    build_knn_order(pre, c, excluded, order, order_dist2);
+    build_knn_order(pre, c, excluded, order);
 
     for (int k = 0; k < (int)order.size(); ++k) {
       int idx = order[k];
@@ -101,9 +97,10 @@ scan_circular_core(const Precompute &pre, const std::vector<int> &observed,
       nZ += observed[idx];
       mZ += denom[idx];
       dbg.dfs_nodes_expanded.fetch_add(1, std::memory_order_relaxed);
-      double stats = Traits::template llr_with_baseline<Tail>(nZ, mZ, nG, mG, baseline);
+      double stats = window_score<Traits, Tail>(nZ, mZ, nG, total, baseline, denom, order.begin(),
+                                                order.begin() + k + 1);
       // Speculative read admits exact positive ties so the deterministic
-      // tie-break (audit CC-2) can decide a thread-order-independent winner.
+      // tie-break can decide a thread-order-independent winner.
       double bs_seen = best_stats_atomic.load(std::memory_order_relaxed);
       if (stats > bs_seen || (stats == bs_seen && stats > 0.0)) {
         std::lock_guard<std::mutex> lk(best_mtx);
@@ -135,9 +132,10 @@ scan_circular_core(const Precompute &pre, const std::vector<int> &observed,
     }
   };
 
-  // Build centers list from provided order or default 0..N-1
+  // Build centers list from provided order or default 0..N-1.  An empty, non-null
+  // order means every centre, as in the flexible core.
   std::vector<int> centers;
-  if (center_order) {
+  if (center_order && !center_order->empty()) {
     centers.reserve(center_order->size());
     for (int c : *center_order)
       if (c >= 0 && c < N)

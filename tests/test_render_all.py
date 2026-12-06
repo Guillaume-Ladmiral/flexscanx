@@ -139,3 +139,83 @@ def test_main_stops_on_first_failed_render_and_propagates_exit_status(tmp_path, 
 
     assert result == 17
     assert calls == [["/opt/quarto", "render", "vignettes/workflows/alpha.qmd", "--execute"]]
+
+
+def test_manhattan_circular_configurations_execute_with_effective_caps(monkeypatch, capsys):
+    """Run the vignette's full and overridden smoke configurations on a short chain."""
+    import os
+    import re
+
+    import numpy as np
+
+    import flexscanx as flx
+
+    qmd = (ROOT / "vignettes/workflows/Manhattan_Breast_Cancer.qmd").read_text()
+    chunks = re.findall(r"^```\{python\}\n(.*?)^```$", qmd, re.MULTILINE | re.DOTALL)
+    setup = next(chunk for chunk in chunks if "FULL_ANALYSIS =" in chunk)
+    setup = setup[setup.index("SIMCOUNT =") :]
+    helper = next(chunk for chunk in chunks if "def scan_label(" in chunk)
+    circular = next(chunk for chunk in chunks if "res_circ_orig =" in chunk)
+    circular = circular.split("# Report tables:")[0]
+    n = 17
+    positions = np.arange(n)
+    fixture = {
+        "N": n,
+        "os": os,
+        "flx": flx,
+        "coords": np.column_stack([1.17**positions, np.zeros(n)]),
+        "obs": np.where(positions < 3, 9, 1),
+        "exp_parity": np.full(n, 3.0),
+    }
+    fixture["row_ptr"], fixture["col_idx"] = flx.csr_from_dense(
+        np.abs(positions[:, None] - positions) == 1
+    )
+    monkeypatch.setenv("SIMCOUNT", "0")
+    monkeypatch.setenv("SIMCOUNT_HEAVY", "0")
+    monkeypatch.setenv("MANHATTAN_SMOKE_K", "6")
+    for full, requested, k, default_s, capped_s in [
+        (1, 4, 17, 15, 17),
+        (0, 3, 6, 6, 3),
+        (0, 6, 6, 6, 6),
+    ]:
+        monkeypatch.setenv("FLEXSCANX_MANHATTAN_FULL_ANALYSIS", str(full))
+        monkeypatch.setenv("MANHATTAN_SMOKE_CLUSTERSIZE", str(requested))
+        ns = dict(fixture)
+        exec(setup, ns)
+        exec(helper, ns)
+        exec(circular, ns)
+        default = ns["res_circ_orig"]["scan_settings"]
+        capped = ns["res_circ_orig_capped"]["scan_settings"]
+        assert default["K"] == capped["K"] == k
+        assert (default["clustersize"], capped["clustersize"]) == (default_s, capped_s)
+        output = capsys.readouterr().out
+        assert f"Default cap CIRCULAR ORIGINAL (K={k}, S={default_s}," in output
+        assert f"Explicit cap CIRCULAR ORIGINAL (K={k}, S={capped_s}," in output
+        assert ("The default and explicit caps both give" in output) == (default_s == capped_s)
+
+
+def test_heavy_check_uses_project_relative_output_path(tmp_path, monkeypatch):
+    from subprocess import CompletedProcess
+
+    mod = _load_module()
+    relative = Path("vignettes/workflows/Manhattan_Breast_Cancer.qmd")
+    _write_vignette(tmp_path, str(relative))
+    output = tmp_path / "rendered"
+    checked = []
+    monkeypatch.setattr(mod.subprocess, "run", lambda cmd, **kwargs: CompletedProcess(cmd, 0))
+    monkeypatch.setattr(mod, "check_manhattan_html", checked.append)
+    assert (
+        mod.main(
+            [
+                "--repo-root",
+                str(tmp_path),
+                "--quarto",
+                "quarto",
+                "--include-heavy",
+                "--output-dir",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert checked == [output / relative.with_suffix(".html")]

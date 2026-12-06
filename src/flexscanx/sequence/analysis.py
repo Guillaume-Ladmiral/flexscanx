@@ -86,10 +86,11 @@ def seq_freq(sequences: np.ndarray, top_n: int | None = 10, normalize: bool = Tr
     freq_table : pd.DataFrame
         DataFrame with columns:
         - 'sequence': tuple representation of each unique sequence
-        - 'count': number of occurrences
-        - 'proportion': fraction of total sequences (if normalize=True)
+        - 'count': number of occurrences (float)
+        - 'proportion': fraction of the non-empty sequences (if normalize=True)
         - 'cumulative': cumulative proportion (if normalize=True)
-        Sorted by descending count.
+        Sorted by descending count; tied patterns are ordered label by label
+        (see Notes).
 
     Examples
     --------
@@ -102,10 +103,10 @@ def seq_freq(sequences: np.ndarray, top_n: int | None = 10, normalize: bool = Tr
     ... ])
     >>> freq = seq_freq(seqs, top_n=3)
     >>> print(freq)
-       sequence  count  proportion  cumulative
-    0  (0,1,1)      2        0.4         0.4
-    1  (0,1,0)      2        0.4         0.8
-    2  (1,0,0)      1        0.2         1.0
+        sequence  count  proportion  cumulative
+    0  (0, 1, 0)    2.0         0.4         0.4
+    1  (0, 1, 1)    2.0         0.4         0.8
+    2  (1, 0, 0)    1.0         0.2         1.0
 
     >>> # Without normalization
     >>> freq = seq_freq(seqs, normalize=False)
@@ -116,6 +117,17 @@ def seq_freq(sequences: np.ndarray, top_n: int | None = 10, normalize: bool = Tr
     -----
     - Sequences are compared element-wise; two sequences are considered identical
       if all corresponding positions have the same values.
+    - A row whose every cell is missing is an empty sequence and is not counted,
+      in the counts or in the proportions' denominator, as traminex's ``seqtab``
+      (like TraMineR) drops empty sequences. Rows with some missing cells
+      are kept; a missing cell counts as a state of its own.
+    - Tied patterns are ordered label by label, as traminex orders them: it
+      compares the joined labels with ICU root collation, in which its separator
+      sorts below every state label. For integer and decimal state codes that is
+      Python's string order of each position's label, with traminex's missing
+      label ``"*"`` after labels that start with ``"-"`` and before all others.
+      Labels with letters of mixed case or accents can order
+      differently, because ICU root collation is not Python's code-point order.
     - For large datasets with many unique sequences, use top_n to limit output size.
     - The 'sequence' column contains tuples for easy inspection and comparison.
 
@@ -129,18 +141,35 @@ def seq_freq(sequences: np.ndarray, top_n: int | None = 10, normalize: bool = Tr
     ):
         raise ValueError(f"top_n must be an integer or None, got {top_n!r}")
 
+    # Empty sequences (every cell missing) are dropped before counting, as
+    # traminex's seqtab drops them.
+    if sequences.shape[0] and sequences.shape[1]:
+        empty = np.asarray(pd.isna(sequences), dtype=bool).all(axis=1)
+        if empty.any():
+            sequences = sequences[~empty]
+    if sequences.shape[0] == 0:
+        columns = ["sequence", "count"] + (["proportion", "cumulative"] if normalize else [])
+        return pd.DataFrame({name: [] for name in columns})
+
     unique_seqs, counts = _row_counts(sequences)
 
-    # traminex stringifies sequence labels before extracting unique rows, so
-    # tied frequencies are ordered lexically by those labels rather than by
-    # first occurrence or native numeric order.
-    def _lexical_key(row: tuple[object, ...]) -> str:
-        labels = ("<NA>" if _state_key(value) is _MISSING_STATE else str(value) for value in row)
-        return "|".join(labels)
+    # traminex orders tied patterns by the ICU root collation of the joined label;
+    # its separator sorts below every state label, so the comparison is label by
+    # label.  For numeric codes that is Python string order per position, with the
+    # missing label "*" after labels starting with "-" and before the rest.
+    def _tie_key(row: tuple[object, ...]) -> tuple[tuple[int, str], ...]:
+        key: list[tuple[int, str]] = []
+        for value in row:
+            if _state_key(value) is _MISSING_STATE:
+                key.append((1, "*"))
+            else:
+                label = str(value)
+                key.append((0, label) if label.startswith("-") else (2, label))
+        return tuple(key)
 
     sort_idx = sorted(
         range(len(unique_seqs)),
-        key=lambda idx: (-float(counts[idx]), _lexical_key(unique_seqs[idx])),
+        key=lambda idx: (-float(counts[idx]), _tie_key(unique_seqs[idx])),
     )
     unique_seqs = [unique_seqs[i] for i in sort_idx]
     counts = counts[sort_idx]
@@ -202,12 +231,12 @@ def seq_trans(sequences: np.ndarray, lag: int = 1, normalize: bool = True) -> pd
     ...     [1, 0, -1, -1]  # HOT→none→COLD→COLD
     ... ])
     >>> trans = seq_trans(seqs, lag=1, normalize=True)
-    >>> print(trans)
-    to        -1    0    1
+    >>> print(trans.round(2))
+    to      -1     0     1
     from
-    -1       1.0  0.0  0.0
-     0       0.0  0.5  0.5
-     1       0.0  0.5  0.5
+    -1    1.00  0.00  0.00
+     0    0.25  0.25  0.50
+     1    0.00  0.75  0.25
 
     >>> # Raw counts
     >>> trans_counts = seq_trans(seqs, lag=1, normalize=False)
@@ -247,8 +276,9 @@ def seq_trans(sequences: np.ndarray, lag: int = 1, normalize: bool = True) -> pd
             raw_sequences == np.rint(raw_sequences)
         ):
             raise ValueError("sequences must contain finite integer-coded states")
-        int64_info = np.iinfo(np.int64)
-        if np.any(raw_sequences < int64_info.min) or np.any(raw_sequences > int64_info.max):
+        # Compare against the exact float bounds: float(int64 max) rounds up to
+        # 2**63, so 2**63 passed the old check and wrapped to -2**63.
+        if np.any(raw_sequences < -(2.0**63)) or np.any(raw_sequences >= 2.0**63):
             raise ValueError("integer-coded states must fit in signed 64-bit range")
         sequences = raw_sequences.astype(np.int64)
     else:
@@ -318,12 +348,17 @@ def seq_entropy(
         (the default), the per-position entropy is divided by ``log(K)``, where
         ``K`` is the number of distinct states across the whole matrix (the
         alphabet size). This yields a value in [0, 1] that is independent of
-        ``base`` and matches ``traminex.seqstatd(include_missing=True)``'s
-        normalized ``Entropy`` row (the source of truth for this statistic).
-        Missing categorical values are therefore counted as an alphabet state.
+        ``base``. Missing values count as one state when present. The traminex
+        reference uses ``seqstatd(include_missing=False)`` for complete data
+        and ``seqstatd(include_missing=True)`` when missing states occur.
+        For a single-state alphabet flexscanx defines normalized entropy as
+        zero. At the parity pin traminex returns NaN because log(1) is zero.
         When False, the unnormalized entropy in ``base`` units is returned. The
         overall (``by_time=False``) diversity entropy is a flexscanx-specific
         measure with no traminex counterpart and is unaffected by this flag.
+        It counts every row, so a row whose cells are all missing is one more
+        pattern; ``seq_freq`` drops such rows, as traminex ``seqtab`` does, so
+        its proportions can be over fewer rows.
     sequences : ndarray of shape (N, T)
         Sequence matrix where each row is a sequence.
     by_time : bool, default=False
@@ -386,12 +421,11 @@ def seq_entropy(
       - High overall entropy: diverse membership trajectories
       - High position entropy: many states represented at that time
       - Low position entropy: dominant state at that time (e.g., most areas not in clusters)
-    - Entropy is computed with small epsilon to avoid log(0).
+    - Only the states present at a position enter the sum, so no log(0) arises
+      and no epsilon is added.
 
-    Deliberate in-sync copy of
-    traminex.seqstatd(include_missing=True)'s normalized Entropy row for the
-    cross-sectional (by_time=True) case; verified by
-    tests/test_traminex_parity_b3_entropy.py.
+    The reference STS uses the observed alphabet and keeps every missing
+    value, including trailing values, as the not-recorded state.
     """
     sequences = np.asarray(sequences)
     if sequences.ndim != 2:
@@ -430,7 +464,7 @@ def seq_entropy(
             else:
                 entropy_per_pos[t] = H_nat / log_base
 
-        return entropy_per_pos
+        return entropy_per_pos + 0.0  # turns -0.0 (one state) into 0.0
 
     else:
         # Overall sequence diversity entropy
@@ -439,4 +473,4 @@ def seq_entropy(
 
         # Shannon entropy; probs are strictly >0 from unique counts.
         H = -np.sum(probs * np.log(probs) / np.log(base_f))
-        return float(H)
+        return float(H) + 0.0  # turns -0.0 (one pattern) into 0.0, as documented

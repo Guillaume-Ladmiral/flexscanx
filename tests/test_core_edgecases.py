@@ -63,6 +63,10 @@ def test_radius_strict_no_out_of_universe_inclusions():
         simcount=0,
         knn_method="graph",
         knn_mode="K_REFILL",
+        # The unconditional null keeps expected=5 as each area's gate mean.  Under the
+        # default MULTINOMIAL null the gate mean is 5 * 57 / 20 = 14.25 (IA-04), and
+        # area 2's 12 cases are then no excess; this test is about the radius.
+        rantype="POISSON",
     )
     with pytest.warns(UserWarning, match="clusterradius excludes nearly all neighbors"):
         strict = scan(clusterradius=0.99, **common)
@@ -82,10 +86,14 @@ def test_radius_strict_no_out_of_universe_inclusions():
     assert loose["max_dist"] <= 2 * 1.01
 
 
-def test_krefill_center_ub_gating_matches_refill_secondary_search():
-    # Reproducer for Phase 3 audit finding:
-    # secondary exclusion removes a top-K neighbor of center 4, K_REFILL admits area 1,
-    # and center-level UB must consider that refilled candidate instead of only the fixed K list.
+def test_center_ub_gating_matches_secondary_search_after_exclusion():
+    # Phase 3 audit reproducer, corrected for IA-03 (owner decision A, 2026-11-23):
+    # the secondary exclusion removes a top-K neighbour of centre 4.  K_REFILL used to
+    # admit area 1 in its place and the expected secondary was [1, 4] (LLR 5.30), a set
+    # inside no centre's original K=3 neighbourhood.  Secondaries now use only windows of
+    # the primary's family, so the admissible candidates are {1} (LLR 0.756) and {4}
+    # (LLR 3.45; centres 2 and 5 fail the RESTRICTED gate).  The centre-level bound must
+    # still agree with the unbounded search.
     coords = np.array(
         [
             [0.0, 0.0],
@@ -130,7 +138,7 @@ def test_krefill_center_ub_gating_matches_refill_secondary_search():
 
     assert res_on["area"] == [3]
     assert res_on["area"] == res_off["area"]
-    assert res_on["secondaries"][0]["area"] == [1, 4]
+    assert res_on["secondaries"][0]["area"] == [4]
     assert res_on["secondaries"][0]["area"] == res_off["secondaries"][0]["area"]
     assert res_on["secondaries"][0]["stats"] == res_off["secondaries"][0]["stats"]
 

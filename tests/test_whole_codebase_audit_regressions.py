@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -254,7 +255,9 @@ def test_filter_significant_clusters_excludes_clusters_without_pvalues():
     ("kwargs", "message"),
     [
         ({"alpha": np.nan}, "alpha must be finite"),
-        ({"tau": np.inf}, "tau must be finite"),
+        # +inf is a valid tau (no level-alpha threshold exists; nothing passes, IA-01).
+        ({"tau": -np.inf}, r"tau must be finite or \+inf"),
+        ({"tau": np.nan}, r"tau must be finite or \+inf"),
         ({"min_size": 1.5}, "min_size must be an integer"),
         ({"max_radius": np.nan}, "max_radius must be finite"),
     ],
@@ -408,12 +411,18 @@ with warnings.catch_warnings(record=True) as caught:
 messages = [str(item.message) for item in caught if "numba is not installed" in str(item.message)]
 assert len(messages) == 1, messages
 """
+    # The subject is "numba absent", so FLEXSCANX_DISABLE_JIT must not leak in from
+    # the caller: with it set, the warning is deliberately silent (docs/ADVANCED_USAGE.md)
+    # and this test failed in CI's base and geo cells and in the pure-Python gate (IA-45).
+    env = dict(os.environ)
+    env.pop("FLEXSCANX_DISABLE_JIT", None)
     completed = subprocess.run(
         [sys.executable, "-c", code],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,
         check=False,
+        env=env,
     )
 
     assert completed.returncode == 0, completed.stderr

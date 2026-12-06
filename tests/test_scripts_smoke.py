@@ -171,13 +171,21 @@ def test_quickcheck_ot_script_smoke(tmp_path):
 
 
 @pytest.mark.skipif(POWERSHELL is None, reason="PowerShell not available")
-def test_check_import_powershell_smoke_uses_env_fallback():
+@pytest.mark.parametrize("temp_set", [False, True])
+def test_check_import_powershell_smoke_uses_env_fallback(tmp_path, monkeypatch, temp_set):
+    (tmp_path / "flexscanx.py").write_text('raise AssertionError("shadowed package")\n')
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    if temp_set:
+        monkeypatch.setenv("TEMP", str(tmp_path))
+    else:
+        monkeypatch.delenv("TEMP", raising=False)
     proc = _run(
         [POWERSHELL, "-NoProfile", "-File", "scripts/check_import.ps1"],
         env={"QUARTO_PYTHON": sys.executable},
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     assert "core_version:" in proc.stdout
+    assert not list(tmp_path.glob("check_flexscanx_import*"))
 
 
 def test_check_import_script_uses_repo_root_not_parent_of_repo():
@@ -272,7 +280,7 @@ def test_render_all_help_smoke():
 def test_check_docs_hygiene_help_smoke():
     proc = _run([sys.executable, "scripts/check_docs_hygiene.py", "--help"])
     assert proc.returncode == 0, proc.stderr or proc.stdout
-    assert "archive layout" in proc.stdout
+    assert "vignette layout" in proc.stdout
 
 
 def test_release_sanity_includes_audit_fix_regressions():

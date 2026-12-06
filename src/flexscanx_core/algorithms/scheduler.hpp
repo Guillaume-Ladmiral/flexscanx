@@ -38,7 +38,7 @@ public:
   // The construction guard supplies the same cleanup if emplace_back throws.
   // Worker 0 runs on the calling thread (the other T-1 workers are spawned), so
   // a cooperative interrupt poll inside fn reaches the thread that owns the
-  // Python call (FXA-188 / D6).  Exceptions from any worker, the caller's own
+  // Python call.  Exceptions from any worker, the caller's own
   // included, are recorded, all threads are cancelled and joined, and the first
   // exception is rethrown here.
   template <class Fn> static inline void for_each_worker(int workers, Fn &&fn) {
@@ -86,7 +86,7 @@ public:
 
   // Center loops.  ``poll`` (optional) is invoked on the calling thread before
   // each center it processes; the calling thread participates as one of the
-  // workers so that a cooperative interrupt (FXA-188 / D6) can stop the whole
+  // workers so that a cooperative interrupt can stop the whole
   // family through the shared cancellation flag.
   template <class Fn, class Poll = std::nullptr_t>
   static inline void for_each_center_atomic(const std::vector<int> &centers, int jobs, Fn &&fn,

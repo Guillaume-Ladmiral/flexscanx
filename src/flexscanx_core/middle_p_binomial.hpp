@@ -1,4 +1,5 @@
 #pragma once
+#include "middle_p_poisson.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -53,24 +54,69 @@ inline long double beta_continued_fraction(long double a, long double b, long do
   return h;
 }
 
-inline double regularized_beta_lower(double a, double b, double x) {
-  if (x <= 0.0)
+// Log PMF with separate success and failure probabilities. Stirling remainders
+// cancel analytically, and the deviance stays small near the mode.
+inline long double binomial_log_mass(long double hits, long double misses, long double p,
+                                     long double q) {
+  const long double n = hits + misses;
+  if (hits == 0)
+    return n * (p < 0.5L ? std::log1p(-p) : std::log(q));
+  if (misses == 0)
+    return n * (q < 0.5L ? std::log1p(-q) : std::log(p));
+  auto deviance = [](long double x, long double mean) {
+    const long double delta = x - mean;
+    const long double log_ratio =
+        std::abs(delta) < mean / 2 ? std::log1p(delta / mean) : std::log(x / mean);
+    return x * log_ratio - delta;
+  };
+  return stirlerr(n) - stirlerr(hits) - stirlerr(misses) - deviance(hits, n * p) -
+         deviance(misses, n * q) - kLnSqrtTwoPi - 0.5L * std::log(hits * misses / n);
+}
+
+inline double regularized_beta_lower(long double a_ld, long double b_ld, long double x_ld,
+                                     long double complement) {
+  if (x_ld <= 0.0L)
     return 0.0;
-  if (x >= 1.0)
+  if (complement <= 0.0L)
     return 1.0;
-  const long double a_ld = static_cast<long double>(a);
-  const long double b_ld = static_cast<long double>(b);
-  const long double x_ld = static_cast<long double>(x);
   const long double front =
-      std::exp(std::lgamma(a_ld + b_ld) - std::lgamma(a_ld) - std::lgamma(b_ld) +
-               a_ld * std::log(x_ld) + b_ld * std::log1p(-x_ld));
+      a_ld * b_ld / (a_ld + b_ld) * std::exp(binomial_log_mass(a_ld, b_ld, x_ld, complement));
   long double result;
   if (x_ld < (a_ld + 1.0L) / (a_ld + b_ld + 2.0L)) {
     result = front * beta_continued_fraction(a_ld, b_ld, x_ld) / a_ld;
   } else {
-    result = 1.0L - front * beta_continued_fraction(b_ld, a_ld, 1.0L - x_ld) / b_ld;
+    result = 1.0L - front * beta_continued_fraction(b_ld, a_ld, complement) / b_ld;
   }
   return static_cast<double>(std::min(1.0L, std::max(0.0L, result)));
+}
+
+// For a rare outcome, the continued fraction evaluated near 1 loses
+// precision in its denominator. Sum masses away from the mode instead.
+// With rare-outcome probability <= 0.001 and 32-bit n the standard
+// deviation is at most 1466; central, broad distributions retain the CF.
+inline double sparse_middle_p(int k, int n, long double p, bool upper) {
+  if (p == 0.0L)
+    return (k == 0) ? 0.5 : (upper ? 0.0 : 1.0);
+  const long double q = 1.0L - p;
+  long double mass = std::exp(binomial_log_mass(k, n - k, p, q));
+  long double tail = 0.5L * mass;
+  const bool sum_upper = k >= n * p;
+  if (sum_upper) {
+    for (int i = k; i < n; ++i) {
+      mass *= (n - i) * p / ((i + 1.0L) * q);
+      if (mass <= tail * std::numeric_limits<long double>::epsilon())
+        break;
+      tail += mass;
+    }
+  } else {
+    for (int i = k; i > 0; --i) {
+      mass *= i * q / ((n - i + 1.0L) * p);
+      if (mass <= tail * std::numeric_limits<long double>::epsilon())
+        break;
+      tail += mass;
+    }
+  }
+  return static_cast<double>(upper == sum_upper ? tail : 1.0L - tail);
 }
 
 } // namespace detail
@@ -84,78 +130,7 @@ inline double binom_pmf(int k, int n, double p) {
     return (k == 0) ? 1.0 : 0.0;
   if (p >= 1.0)
     return (k == n) ? 1.0 : 0.0;
-  const long double logpmf =
-      std::lgamma(static_cast<long double>(n) + 1.0L) -
-      std::lgamma(static_cast<long double>(k) + 1.0L) -
-      std::lgamma(static_cast<long double>(n - k) + 1.0L) +
-      static_cast<long double>(k) * std::log(static_cast<long double>(p)) +
-      static_cast<long double>(n - k) * std::log1p(-static_cast<long double>(p));
-  const double v = static_cast<double>(std::exp(logpmf));
-  if (!std::isfinite(v))
-    return 0.0;
-  return v;
-}
-
-inline double binom_cdf(int k, int n, double p) {
-  if (k < 0)
-    return 0.0;
-  if (k >= n)
-    return 1.0;
-  if (n == 0)
-    return 1.0;
-  if (p <= 0.0)
-    return 1.0; // all mass at 0
-  if (p >= 1.0)
-    return (k >= n) ? 1.0 : 0.0;
-  // For p > 0.5 use the symmetric complement: P(X<=k | n,p) = 1 - P(X<=n-k-1 | n,1-p).
-  // This avoids the ratio p/(1-p) >> 1 that causes the recurrence to overflow for p near 1.
-  if (p > 0.5)
-    return 1.0 - binom_cdf(n - k - 1, n, 1.0 - p);
-  double log1mp = std::log(1.0 - p);
-  double log_pmf0 = n * log1mp;
-  if (log_pmf0 > -700.0) {
-    // Fast path: pmf(0) = (1-p)^n is representable, use the linear recurrence
-    // pmf(i) = pmf(i-1)*(n-i+1)/i * p/(1-p). The ratio p/(1-p) <= 1 here, so
-    // no overflow; terms only grow toward the mode, so no mid-sum underflow.
-    double pmf0 = std::exp(log_pmf0);
-    double cdf = pmf0;
-    double pmf = pmf0;
-    for (int i = 1; i <= k; ++i) {
-      pmf *= ((double)(n - i + 1) / (double)i) * (p / (1.0 - p));
-      cdf += pmf;
-      if (cdf >= 1.0) {
-        cdf = 1.0;
-        break;
-      }
-    }
-    if (cdf < 0.0)
-      cdf = 0.0;
-    if (cdf > 1.0)
-      cdf = 1.0;
-    return cdf;
-  }
-  // Underflow regime (n*|log(1-p)| > ~708, e.g. n >~ 1021 at p = 0.5): the
-  // base term underflows to 0 in double, which previously made the whole CDF
-  // collapse to 0 (audit 2026-06-11, finding CC-3) and corrupted RESTRICTED
-  // BINOMIAL gating at large populations. Accumulate the sum in log space via
-  // a streaming logaddexp over the same recurrence instead.
-  double log_ratio = std::log(p) - log1mp;
-  double log_pmf = log_pmf0;
-  double log_cdf = log_pmf0;
-  for (int i = 1; i <= k; ++i) {
-    log_pmf += std::log((double)(n - i + 1) / (double)i) + log_ratio;
-    double hi = (log_cdf > log_pmf) ? log_cdf : log_pmf;
-    double lo = (log_cdf > log_pmf) ? log_pmf : log_cdf;
-    log_cdf = hi + std::log1p(std::exp(lo - hi));
-    if (log_cdf >= 0.0)
-      return 1.0;
-  }
-  double cdf = std::exp(log_cdf);
-  if (cdf < 0.0)
-    cdf = 0.0;
-  if (cdf > 1.0)
-    cdf = 1.0;
-  return cdf;
+  return static_cast<double>(std::exp(detail::binomial_log_mass(k, n - k, p, 1.0L - p)));
 }
 
 // Upper-tail middle p (HOT): midp_upper(ax) = Pr{X > ax} + 0.5*Pr{X=ax}.
@@ -167,16 +142,20 @@ inline double binomial_middle_p_upper(int ax, int n, double p) {
     return 0.0;
   if (p == 0.5 && ax == n - ax)
     return 0.5;
+  if (p <= 0.001)
+    return detail::sparse_middle_p(ax, n, p, true);
+  if (1.0 - p <= 0.001)
+    return detail::sparse_middle_p(n - ax, n, 1.0L - p, false);
   const double pmf = binom_pmf(ax, n, p);
-  const double upper_strict = (ax < n)
-                                  ? detail::regularized_beta_lower(static_cast<double>(ax) + 1.0,
-                                                                   static_cast<double>(n - ax), p)
-                                  : 0.0;
+  const double upper_strict =
+      (ax < n) ? detail::regularized_beta_lower(static_cast<double>(ax) + 1.0,
+                                                static_cast<double>(n - ax), p, 1.0L - p)
+               : 0.0;
   double mid = upper_strict + 0.5 * pmf;
   if (mid > 0.5) {
     const double lower_strict =
         (ax > 0) ? detail::regularized_beta_lower(static_cast<double>(n - ax) + 1.0,
-                                                  static_cast<double>(ax), 1.0 - p)
+                                                  static_cast<double>(ax), 1.0L - p, p)
                  : 0.0;
     mid = 1.0 - (lower_strict + 0.5 * pmf);
   }
@@ -197,17 +176,21 @@ inline double binomial_middle_p_lower(int ax, int n, double p) {
     return 1.0;
   if (p == 0.5 && ax == n - ax)
     return 0.5;
+  if (p <= 0.001)
+    return detail::sparse_middle_p(ax, n, p, false);
+  if (1.0 - p <= 0.001)
+    return detail::sparse_middle_p(n - ax, n, 1.0L - p, true);
   const double pmf = binom_pmf(ax, n, p);
   const double lower_strict =
       (ax > 0) ? detail::regularized_beta_lower(static_cast<double>(n - ax) + 1.0,
-                                                static_cast<double>(ax), 1.0 - p)
+                                                static_cast<double>(ax), 1.0L - p, p)
                : 0.0;
   double low = lower_strict + 0.5 * pmf;
   if (low > 0.5) {
-    const double upper_strict = (ax < n)
-                                    ? detail::regularized_beta_lower(static_cast<double>(ax) + 1.0,
-                                                                     static_cast<double>(n - ax), p)
-                                    : 0.0;
+    const double upper_strict =
+        (ax < n) ? detail::regularized_beta_lower(static_cast<double>(ax) + 1.0,
+                                                  static_cast<double>(n - ax), p, 1.0L - p)
+                 : 0.0;
     low = 1.0 - (upper_strict + 0.5 * pmf);
   }
   if (low < 0.0)

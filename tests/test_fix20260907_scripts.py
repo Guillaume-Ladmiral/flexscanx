@@ -85,7 +85,10 @@ _MANAGED_MARKER = "<!-- BEGIN GENERATED: maintained_last_updated -->"
     "relative", ["docs/MIGRATION_FROM_RFLEXSCAN.md", "docs/TRAMINEX_SEQUENCE_PROVENANCE.md"]
 )
 def test_hand_dated_documents_are_metadata_managed(relative: str) -> None:
-    import tomllib
+    try:  # Python 3.11+
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10: pytest itself depends on tomli there
+        import tomli as tomllib
 
     text = (REPO_ROOT / relative).read_text(encoding="utf-8")
     assert _MANAGED_MARKER in text, f"{relative} lacks the managed last-updated block"

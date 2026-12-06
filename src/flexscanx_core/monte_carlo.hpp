@@ -8,17 +8,25 @@
 
 namespace flexscanx_core {
 
-// std::poisson_distribution<int> cannot represent a mean beyond its result
-// type's positive range.  Reject it explicitly instead of entering a
-// libstdc++ sampling path that can fail to terminate for oversized means.
+// std::poisson_distribution<int> cannot return a draw above INT_MAX.  At a mean of
+// INT_MAX about half the draws would exceed it and be truncated, leaving the sample
+// mean 36 standard errors low and the variance 8.2e8 instead of 2.1e9.  The largest accepted mean
+// therefore lies 12 standard deviations below INT_MAX, where a draw above INT_MAX has probability
+// ~1e-33; draws for every smaller mean are unchanged.  Larger means are rejected instead of
+// entering a libstdc++ sampling path that can also fail to terminate for oversized means.
+inline double poisson_mean_max() noexcept {
+  const double int_max = static_cast<double>(std::numeric_limits<int>::max());
+  return int_max - 12.0 * std::sqrt(int_max);
+}
+
 inline bool poisson_mean_supported(double mean) noexcept {
-  return std::isfinite(mean) && mean >= 0.0 &&
-         mean <= static_cast<double>(std::numeric_limits<int>::max());
+  return std::isfinite(mean) && mean >= 0.0 && mean <= poisson_mean_max();
 }
 
 inline void require_supported_poisson_mean(double mean) {
-  if (std::isfinite(mean) && mean > static_cast<double>(std::numeric_limits<int>::max()))
-    throw std::domain_error("Poisson mean exceeds the supported int range");
+  if (std::isfinite(mean) && mean > poisson_mean_max())
+    throw std::domain_error("Poisson mean exceeds the supported int range (largest accepted "
+                            "mean: INT_MAX - 12 sqrt(INT_MAX), about 2.1469e9)");
 }
 
 // -----------------------------------------------------------------------------

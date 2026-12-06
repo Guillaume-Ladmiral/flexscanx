@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import flexscanx._core as core
 
@@ -47,5 +48,9 @@ def test_toy_scan_flexible_hot():
     # Check keys existence
     for k in ["area", "n_case", "expected", "Rate_Ratio", "stats"]:
         assert k in res
-    # stats should be non-negative
-    assert res["stats"] >= 0.0
+    # Exact answer (IA-35, tests A F10): null mean 5*18/20 = 4.5 per area; area 2
+    # (6 cases, upper mid-p 0.23) fails the default 0.2 gate, so the cluster is
+    # area 1 with LLR 10*ln(10/4.5) + 8*ln(8/13.5) and rate ratio (10/5)/(8/15).
+    assert res["area"] == [1]
+    assert res["stats"] == pytest.approx(10 * np.log(10 / 4.5) + 8 * np.log(8 / 13.5), rel=1e-12)
+    assert res["Rate_Ratio"] == pytest.approx(3.75, rel=1e-12)

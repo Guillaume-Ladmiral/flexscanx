@@ -27,6 +27,7 @@ from ._result_format import (
 from ._scan_internal import (
     _CRN_DEFAULT_SEED,
     _build_base_settings,
+    _cross_model_denominator_error,
     _extract_geodataframe_data,
     _normalize_clustertype,
     _normalize_model_and_rantype,
@@ -39,6 +40,7 @@ from ._scan_internal import (
     _validate_denominator,
     _validate_scan_common,
     _validate_seed,
+    warn_circular_prefix_ties,
     warn_exact_flexible_large_k,
     warn_pruning_heuristics_enabled,
 )
@@ -71,9 +73,9 @@ def _json_safe_provenance_value(value: Any) -> Any:
 def _json_safe_time_label(value: Any) -> Any:
     """Return one ``scan_series`` time label as a strict-JSON scalar.
 
-    ``times`` used to be stored verbatim, so a numpy or pandas time index broke
-    ``json.dumps(result, allow_nan=False)`` even though the package guarantees a
-    strict-JSON envelope (FXA-172).  Native JSON scalars pass through; numpy
+    Stored verbatim, a numpy or pandas time index would break
+    ``json.dumps(result, allow_nan=False)``, and the package guarantees a
+    strict-JSON envelope.  Native JSON scalars pass through; numpy
     scalars become their Python equivalents; datetime-like labels (``datetime``,
     ``pandas.Timestamp``, ``numpy.datetime64``) become ISO 8601 strings so the
     label is preserved rather than reduced to an integer count of nanoseconds;
@@ -118,6 +120,12 @@ def _effective_static_provenance(
                 else str("graph" if knn_method is None else knn_method).strip().lower()
             ),
             "knn_mode": str(desc.get("knn_mode", knn_mode or "K_REFILL")).upper(),
+            # Whether the handle holds the K_REFILL extended list: False for
+            # K_FIXED and when the N > 5,000 guardrail declined to build it.
+            # Neither value changes the windows searched.
+            "knn_refill_enabled": (
+                bool(desc["refill_enabled"]) if "refill_enabled" in desc else None
+            ),
             "knn_refill_force": (
                 None
                 if reused_handle
@@ -164,6 +172,11 @@ def _build_scan_provenance(
         "simcount_requested": int(requested_simcount),
         "simcount_actual": None,
         "rantype": str(base_settings["rantype"]),
+        "null_parameters": {
+            "BINOMIAL": "pooled_probability_fitted",
+            "MULTINOMIAL": "conditional_on_observed_total",
+            "POISSON": "fixed_area_means",
+        }[str(base_settings["rantype"])],
         "mc_early_stop": bool(base_settings["mc_early_stop"]),
         "mc_early_stop_requested": bool(requested_mc_early_stop),
         "mc_alpha": float(base_settings["mc_alpha"]),
@@ -233,7 +246,7 @@ def scan(
     # Early stop for secondary enumeration
     secondary_p_stop: float | None = None,
     secondary_stats_stop: float | None = None,
-    # Null distribution for ranking secondary clusters (MC-6 / DEF-STOP)
+    # Null distribution for ranking secondary clusters
     secondary_null: str = "full",
 ) -> ScanResultDict | BothResultDict:
     """Single-slice spatial scan using the compiled C++ core.
@@ -274,7 +287,13 @@ def scan(
     ralpha : float, default 0.2
         Middle-p threshold for RESTRICTED per-region screening (centre and
         nodes).  Areas whose direction-appropriate marginal middle-p exceeds this
-        value are screened out.  For ``clustertype="BOTH"`` the two-sided
+        value are screened out.  For the Poisson model each area's middle-p uses
+        its mean under the selected null: ``expected[i] * sum(observed) /
+        sum(expected)`` under the default ``rantype="MULTINOMIAL"`` (conditional
+        on the total, so only relative expected values matter, as for the LLR),
+        and ``expected[i]`` itself under ``rantype="POISSON"``, whose null
+        hypothesis fixes the absolute means.  The Binomial gate uses the pooled
+        rate ``sum(observed) / sum(population)``.  For ``clustertype="BOTH"`` the two-sided
         restricted statistic screens each tail at ``ralpha/2`` (Bonferroni split;
         Tango 2008, p.81): the two one-sided sub-scans run at ``ralpha/2`` while
         the merged result still reports the configured ``ralpha``.
@@ -285,9 +304,11 @@ def scan(
         Length-N area labels attached to cluster ``'name'`` keys in results.
     handle : ScanHandle, optional
         Precomputed static handle from ``build_static()``.  When provided, the
-        handle's coordinates and graph are reused and *coords*, *adjacency*,
-        *K*, *clusterradius*, *knn_mode* and *knn_refill_force* must either be
-        omitted or agree with the handle; a conflicting value raises
+        handle's coordinates and graph are reused: *coords* and *adjacency* must
+        be omitted (any value, even an identical one, raises ``ValueError``), as
+        must an explicit *knn_refill_force* and a *knn_method* other than
+        ``'graph'``.  *K*, *clusterradius* and *knn_mode* may be repeated only
+        when they agree with the handle; a conflicting value raises
         ``ValueError`` rather than being silently discarded.
     secondary : int or "ALL", optional
         Enumerate non-overlapping secondary clusters.  ``None`` (default)
@@ -302,10 +323,13 @@ def scan(
         Number of Monte Carlo replications.  Pass 0 to disable MC (no p-value).
     rantype : str, optional
         Null distribution for MC: ``'MULTINOMIAL'`` or ``'POISSON'`` (POISSON
-        model); ``'BINOMIAL'`` (BINOMIAL model).  Default resolves per model.
+        model); ``'BINOMIAL'`` (BINOMIAL model). The latter draws independent
+        counts at the common probability fitted to the observation, giving a
+        parametric-bootstrap approximation to the null distribution.
     mc_early_stop : bool, default False
         Stop MC early when the Wilson 95 % CI for the p-value no longer straddles
-        *mc_alpha*.  For ``clustertype="BOTH"`` the full requested simulation
+        *mc_alpha*. The fixed-budget exchangeable-rank bound does not apply after
+        this data-dependent stop. For ``clustertype="BOTH"`` the full requested simulation
         budget is used so HOT/COLD replicate maxima remain aligned and the
         two-sided stopping decision cannot be made from a one-sided sub-scan.
     mc_alpha : float, default 0.05
@@ -322,18 +346,17 @@ def scan(
         with pruning / exploration counters.
     enable_center_ub_gating : bool, optional
         Override the centre-level upper-bound gate (flexible scans).
-        Default ``None`` uses the compiled core default (**disabled** since the
-        2026-06-11 audit: the greedy bound is heuristic and enabling it may
-        return suboptimal clusters).
+        Default ``None`` uses the compiled core default (**disabled**: the
+        greedy bound is heuristic and enabling it may return suboptimal
+        clusters).
     cache_candidate_llr : bool, optional
         Override per-candidate LLR caching (flexible scans).
         Default ``None`` uses the compiled core default (enabled).
     enable_frame_ub_prune : bool, optional
         Override per-frame upper-bound pruning (flexible scans).
-        Default ``None`` uses the compiled core default (**disabled** since the
-        2026-06-11 audit: the greedy bound is not a valid upper bound, so
-        enabling it may return suboptimal clusters; opt-in speed heuristic
-        only).  Has no effect on circular scans.
+        Default ``None`` uses the compiled core default (**disabled**: the
+        greedy bound is not a valid upper bound, so enabling it may return
+        suboptimal clusters; opt-in speed heuristic only).  Has no effect on circular scans.
     scheduler_backend : str, optional
         Centre-iteration scheduler: ``'ATOMIC'`` (default) or ``'WORK_STEAL'``.
     knn_method : str, optional
@@ -342,13 +365,16 @@ def scan(
         (ignores *adjacency* even if supplied). Defaults to ``'graph'`` for a
         newly built handle.
     knn_mode : str, optional
-        ``'K_REFILL'`` precomputes an extended sorted list and refills
-        when near neighbours are excluded; ``'K_FIXED'`` uses deterministic
-        top-K (distance², then index tie-break). Defaults to ``'K_REFILL'`` for
-        a newly built handle.
+        ``'K_REFILL'`` or ``'K_FIXED'``; both give identical results, because
+        every window lies within the centre's deterministic top-K neighbours
+        (distance², then index tie-break) and an excluded area is never
+        replaced by a farther one.  ``'K_REFILL'`` still precomputes an
+        extended list, kept for compatibility and provenance only.  Defaults to
+        ``'K_REFILL'`` for a newly built handle.
     knn_refill_force : bool, optional
-        Force-enable K_REFILL on large N (overrides the built-in guardrail).
-        Defaults to False for a newly built handle.
+        Build the K_REFILL extended list on large N (overrides the built-in
+        N > 5000 guardrail); no effect on results.  Defaults to False for a
+        newly built handle.
     both_parallel : bool, default False
         When *clustertype* is ``'BOTH'``, run HOT and COLD scans in parallel
         Python threads.  Forces *n_jobs_centers* = 1 per direction to avoid
@@ -363,26 +389,40 @@ def scan(
         or ``'EB'`` (empirical-Bayes shrinkage).
     secondary_p_stop : float, optional
         Stop secondary enumeration when the next cluster's MC p-value exceeds
-        this threshold.  Effective default is 1.0 (no practical pruning).
+        this threshold.  Effective default is 1.0 (no practical pruning).  For
+        ``clustertype='BOTH'`` the envelope's secondaries are stopped on the
+        two-sided p-value they report; the directional sub-results keep their
+        one-sided stop.
     secondary_stats_stop : float, optional
-        Stop secondary enumeration when the next cluster's LLR statistic falls
-        below this threshold.
+        Stop secondary enumeration when the next cluster's LLR statistic is not
+        strictly greater than this threshold (a tie stops).  It never filters the
+        primary: to report only clusters above a calibrated tau, filter the result
+        with ``filter_significant_clusters(result, alpha=None, tau=tau)`` (for
+        ``clustertype="BOTH"``, filter ``result["hot"]`` and ``result["cold"]``
+        each with its own direction's tau; calibration is one-sided).
     secondary_null : str, default "full"
         Monte-Carlo null distribution each *secondary* cluster's statistic is
         ranked against (no effect on the MLC/primary or when no secondaries are
-        requested):
+        requested).  For ``clustertype="BOTH"`` the envelope primary and its
+        secondaries (``result["primary"]["secondaries"]``) are always ranked
+        against the combined full-region two-sided null; the setting applies only
+        to the secondaries of the directional ``result["hot"]`` and
+        ``result["cold"]`` sub-results:
 
         * ``'full'`` (default, paper-faithful) -- rank every secondary against
           the same unconditional full-region null already computed for the
-          primary, i.e. "as if it were the primary cluster" (DEF-STOP; Otani &
+          primary, i.e. "as if it were the primary cluster" (Otani &
           Takahashi 2021 §2.4).  The secondary *window search* still excludes
           already-detected areas (non-overlap); only the reference null is the
           full-region one.
         * ``'conditional'`` -- recompute the null over only the windows that
-          avoid detected areas.  These maxima are <= the full-region maxima, so
-          secondary p-values are anti-conservative relative to the paper.  This
-          was flexscanx's behaviour through 0.0.2; pass it to reproduce the old
-          secondary p-values.
+          avoid detected areas.  A secondary uses only windows of the primary's
+          own family (FLEXIBLE: connected sets inside the centre's K nearest
+          areas; CIRCULAR: distance-ordered prefixes that stop before the first
+          detected area), so on identical replicates these maxima are <= the
+          full-region maxima and the p-values are never larger than the full
+          ones (exactly so without ``mc_early_stop``); they are anti-conservative
+          relative to the paper.
 
     Returns
     -------
@@ -421,6 +461,15 @@ def scan(
     if arr_obs_np.ndim != 1:
         raise ValueError(f"observed must be a 1D array, got shape {arr_obs_np.shape}")
 
+    # Check the observed length against the coordinates before building anything or
+    # warning about cost; a reused handle is checked by its own N.
+    if handle is None and coords is not None:
+        n_coords = int(np.asarray(coords).shape[0])
+        if len(arr_obs_np) != n_coords:
+            raise ValueError(
+                f"observed length mismatch: got {len(arr_obs_np)}, expected N={n_coords}"
+            )
+
     # Build or reuse handle using shared utility
     N_from_obs = int(len(arr_obs_np)) if handle is not None else None
     reused_handle = handle is not None
@@ -440,6 +489,7 @@ def scan(
     names = _normalize_names(names, N)
     warn_on_cap = clustersize_was_set
     clustersize_eff = _resolve_clustersize(clustersize, K, warn=warn_on_cap)
+    warn_circular_prefix_ties(_scanmethod_u, static_desc, clustersize_eff)
 
     base_settings = _build_base_settings(
         N=N,
@@ -531,8 +581,8 @@ def scan(
     both_settings = dict(base_settings)
     if _stattype_u == "RESTRICTED":
         both_settings["ralpha"] = float(base_settings["ralpha"]) / 2.0
-    # MC-3 (Option A): the BOTH envelope is ranked against ONE combined two-sided
-    # null = per-replicate max(hot_sim_max, cold_sim_max) (DEF-BOTH/DEF-MC-NULLMAX).
+    # The BOTH envelope is ranked against ONE combined two-sided null =
+    # per-replicate max(hot_sim_max, cold_sim_max).
     # Ask each one-sided sub-scan to return its full-region null-max array so
     # _build_both_result can combine them; the two sub-scans share seed/time_index
     # (counter-based CRN), so replicate b aligns across directions.
@@ -607,7 +657,12 @@ def scan(
             core_module=core,
         )
 
-    both = _build_both_result(res_hot, res_cold, provenance=provenance)
+    both = _build_both_result(
+        res_hot,
+        res_cold,
+        provenance=provenance,
+        secondary_p_stop=both_settings.get("secondary_p_stop"),
+    )
     return validate_scan_result_contract(both, require_scan_settings=True)  # type: ignore[return-value]
 
 
@@ -688,7 +743,8 @@ def scan_series(
         Maximum cluster radius. Omission means unlimited for a newly built
         handle and defers to an existing handle's metadata.
     ralpha : float, default 0.2
-        Middle-p threshold for RESTRICTED centre pre-screening.
+        Middle-p threshold for RESTRICTED per-region screening of centres and
+        nodes, with the null-model gate mean described in ``scan()``.
     K : int, optional
         KNN horizon (default ``min(15, N)``).
     simcount : int, default 999
@@ -718,10 +774,11 @@ def scan_series(
         KNN adjacency source: ``'graph'`` or ``'geometry'``. Defaults to
         ``'graph'`` for a newly built handle.
     knn_mode : str, optional
-        KNN precompute mode: ``'K_REFILL'`` or ``'K_FIXED'``. Defaults to
-        ``'K_REFILL'`` for a newly built handle.
+        KNN precompute mode: ``'K_REFILL'`` or ``'K_FIXED'`` (identical results;
+        see ``scan()``). Defaults to ``'K_REFILL'`` for a newly built handle.
     knn_refill_force : bool, optional
-        Force K_REFILL on large N. Defaults to False for a newly built handle.
+        Build the K_REFILL extended list on large N; no effect on results.
+        Defaults to False for a newly built handle.
     both_parallel : bool, default False
         Run HOT and COLD in parallel Python threads per time slice (forces
         *n_jobs_centers* = 1 per direction).
@@ -731,9 +788,14 @@ def scan_series(
         Parallel workers across time slices.  ``None`` (default) is sequential.
         Setting > 1 disables *warm_start* (a warning is emitted).
     warm_start : bool, default False
-        Pass cluster centres from time t-1 as priority centres for time t,
-        potentially reducing work on slowly-evolving data.  Silently ignored
-        when *n_jobs_time* > 1.
+        Pass cluster centres from time t-1 as priority centres for time t, so
+        they are scanned first.  Results are unchanged.  Scanning order matters
+        only to the opt-in pruning heuristics (*enable_frame_ub_prune*,
+        *enable_center_ub_gating*), where an early high statistic lets the
+        bounds prune more; the default exact search scans every centre anyway,
+        and for RESTRICTED scans priority centres switch off the precomputed
+        gate cache, so warm starts can add work.  Ignored, with a
+        ``UserWarning``, when *n_jobs_time* > 1.
     times : sequence, optional
         Custom time labels for ``result['times']``.  Defaults to 0-based integers.
         Labels are stored as strict-JSON scalars: numpy integers and floats become
@@ -776,7 +838,7 @@ def scan_series(
         else 1
     )
     simcount = validate_integer_parameter(simcount, "simcount", minimum=0)
-    # Warn when warm_start is silently ignored due to parallel time processing
+    # Warn when warm_start is ignored because time slices run in parallel
     if warm_start and n_jobs_time_i > 1:
         warn_at_caller(
             "warm_start=True is ignored when n_jobs_time > 1 (parallel time slices). "
@@ -791,6 +853,12 @@ def scan_series(
     T, N = obs_raw.shape
     if T < 1:
         raise ValueError("observed must contain at least one time slice")
+    # The same early length check as scan(), before any handle is built.
+    # A reused handle is checked against its own N by ensure_static_handle.
+    if handle is None and coords is not None:
+        n_coords = int(_np.asarray(coords).shape[0])
+        if N != n_coords:
+            raise ValueError(f"observed length mismatch: got {N}, expected N={n_coords}")
     if times is not None and len(times) != T:
         raise ValueError(f"times must have length T ({T}), got {len(times)}")
     names = _normalize_names(names, N)
@@ -807,35 +875,27 @@ def scan_series(
     # Cross-model parameter checks must happen BEFORE the routing branch so that
     # scan_series raises the same ValueError as scan() rather than silently
     # ignoring the wrong parameter and then complaining about the missing one.
-    if _model_u == "BINOMIAL" and expected is not None:
-        raise ValueError(
-            "model='BINOMIAL': Parameter 'expected' is not accepted for BINOMIAL. "
-            "Use 'population' instead (integer trial counts matching observed shape)."
-        )
-    if _model_u == "POISSON" and population is not None:
-        raise ValueError(
-            "model='POISSON': Parameter 'population' is not accepted. "
-            "Use 'expected' instead (positive floats matching observed shape)."
-        )
-    expected_arr = None
-    population_arr = None
+    cross_model = _cross_model_denominator_error(_model_u, expected, population)
+    if cross_model is not None:
+        raise ValueError(cross_model)
     raw_denom = population if _model_u == "BINOMIAL" else expected
-    if raw_denom is not None:
-        denom_raw = _np.asarray(raw_denom)
-        if denom_raw.shape != (T, N):
-            kind = "population" if _model_u == "BINOMIAL" else "expected"
-            raise ValueError(f"{kind} must match observed shape T x N")
-        if _model_u == "BINOMIAL":
-            population_arr = denom_raw
-        else:
-            expected_arr = denom_raw
-    # Flatten 2D inputs for shared validation; _validate_denominator rejects cross-model
-    # parameters (expected= for BINOMIAL, population= for POISSON) with a clear ValueError.
-    flat_expected = expected_arr.reshape(-1).tolist() if expected_arr is not None else None
-    flat_population = population_arr.reshape(-1).tolist() if population_arr is not None else None
-    exp = _validate_denominator(
-        _model_u, flat_expected, flat_population, obs.reshape(-1), T * N
-    ).reshape(T, N)
+    denom = _np.asarray(raw_denom) if raw_denom is not None else None
+    if denom is not None and denom.shape != (T, N):
+        kind = "population" if _model_u == "BINOMIAL" else "expected"
+        raise ValueError(f"{kind} must match observed shape T x N")
+    exp = _np.empty((T, N), dtype=_np.float64)
+    for t in range(T):
+        row = denom[t] if denom is not None else None
+        try:
+            exp[t] = _validate_denominator(
+                _model_u,
+                row if _model_u == "POISSON" else None,
+                row if _model_u == "BINOMIAL" else None,
+                obs[t],
+                N,
+            )
+        except ValueError as exc:
+            raise ValueError(f"time slice {t}: {exc}") from exc
 
     # Build or reuse handle using shared utility
     reused_handle = handle is not None
@@ -851,6 +911,7 @@ def scan_series(
             pass
     warn_on_cap = clustersize_was_set
     clustersize_eff = _resolve_clustersize(clustersize, K, warn=warn_on_cap)
+    warn_circular_prefix_ties(_scanmethod_u, static_desc, clustersize_eff)
     warn_pruning_heuristics_enabled(_scanmethod_u, enable_frame_ub_prune, enable_center_ub_gating)
     warn_exact_flexible_large_k(
         _scanmethod_u,
@@ -933,7 +994,11 @@ def scan_series(
         knn_mode=knn_mode,
         knn_refill_force=knn_refill_force,
     )
-    n_jobs_centers_eff = 1 if max_workers > 1 or both_parallel else n_jobs_centers
+    # both_parallel runs HOT and COLD in two threads, so it caps the centre threads
+    # only for BOTH, as in scan().
+    n_jobs_centers_eff = (
+        1 if max_workers > 1 or (both_parallel and _clustertype_u == "BOTH") else n_jobs_centers
+    )
     provenance_settings = _build_base_settings(
         N=N,
         ralpha=ralpha,
@@ -1072,16 +1137,7 @@ def scan_from_geodataframe(
             "from gdf; call scan(handle=...) directly to reuse a precompute handle."
         )
 
-    from .graph import csr_from_geodataframe_contiguity as _csr_from_gdf
-
-    coords, area_ids = _extract_geodataframe_data(gdf, id_col)
-
-    row_ptr, col_idx = _csr_from_gdf(gdf, method=contiguity)
-
-    names_eff = _normalize_names(names, len(area_ids))
-    if names_eff is None:
-        names_eff = [str(v) for v in area_ids]
-
+    # Reject forbidden kwargs before building the contiguity graph.
     _INTERNAL_KWARGS = ("coords", "adjacency")
     for _k in _INTERNAL_KWARGS:
         if _k in kwargs:
@@ -1089,6 +1145,16 @@ def scan_from_geodataframe(
                 f"scan_from_geodataframe: '{_k}' is built internally from gdf; "
                 "do not pass it via kwargs."
             )
+
+    from . import graph as _graph
+
+    coords, area_ids = _extract_geodataframe_data(gdf, id_col)
+
+    row_ptr, col_idx = _graph.csr_from_geodataframe_contiguity(gdf, method=contiguity)
+
+    names_eff = _normalize_names(names, len(area_ids))
+    if names_eff is None:
+        names_eff = [str(v) for v in area_ids]
 
     result = scan(
         coords=coords,

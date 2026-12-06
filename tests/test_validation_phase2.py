@@ -78,10 +78,30 @@ def test_graph_compactness_and_autocorr_hot():
     sil = silhouette_graph(row_ptr, col_idx, membership)
     dunn = dunn_graph(row_ptr, col_idx, membership)
     moran_I = morans_I_within(observed_hot, expected, row_ptr, col_idx, membership)
-    assert -1.0 <= sil["mean"] <= 1.0
-    assert dunn > 0.0
-    # For a planted hot block, autocorrelation should be non-negative
-    assert moran_I >= -0.25
+    # Exact values, derived independently (IA-35, FX-27: the assertions were
+    # range-only).  The cluster is the central 2x2 block of a 6x6 rook grid, so
+    # graph distances are Manhattan distances.  For every member a = (1+1+2)/3;
+    # its distances to all 36 cells sum to 54+54 = 108, of which 4 go to members,
+    # so b = 104/32 = 3.25 and s = (b - a)/b = 23/39 for all four members.
+    assert sil["values"] == pytest.approx([23 / 39] * 4)
+    assert sil["mean"] == pytest.approx(23 / 39)
+    # Dunn variant: separation 1 (a member touches the complement) / diameter 2.
+    assert dunn == pytest.approx(0.5)
+    # Moran's I on the four members' Poisson residuals (o - e)/sqrt(e), with the
+    # block's four rook edges counted in both directions (W = 8).
+    mem = np.asarray(membership)
+    members = np.flatnonzero(mem == 1)
+    obs = np.asarray(observed_hot, dtype=float)
+    resid = (obs[members] - expected[members]) / np.sqrt(expected[members])
+    dev = resid - resid.mean()
+    pos = {node: k for k, node in enumerate(members)}
+    cross = sum(
+        dev[pos[u]] * dev[pos[v]]
+        for u in members
+        for v in col_idx[row_ptr[u] : row_ptr[u + 1]]
+        if v in pos
+    )
+    assert moran_I == pytest.approx((len(members) / 8.0) * cross / float(np.sum(dev**2)))
 
 
 def test_join_counts_nonnegative():

@@ -6,7 +6,7 @@
 namespace flexscanx_core {
 
 // One-time baseline: nG*log(pTot) + (mG-nG)*log(1-pTot), guarded for degenerate inputs.
-// Identical to the c0 term previously computed inside every llr call.
+// Computed once per scan rather than inside every llr call.
 inline double binomial_baseline(double nG, double mG) {
   double pTot = (mG > 0.0) ? (nG / mG) : 0.0;
   if (pTot <= 0.0 || pTot >= 1.0)

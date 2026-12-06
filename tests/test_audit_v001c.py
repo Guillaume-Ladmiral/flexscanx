@@ -92,10 +92,15 @@ def test_default_scan_finds_optimum_small_graph():
         nG, mG = float(obs.sum()), float(exp.sum())
         for hot in (True, False):
             brute = 0.0
+            winners: list = []
             for sset in subsets:
                 nZ = float(sum(obs[i] for i in sset))
                 mZ = float(sum(exp[i] for i in sset))
-                brute = max(brute, _llr_poisson(nZ, mZ, nG, mG, hot))
+                value = _llr_poisson(nZ, mZ, nG, mG, hot)
+                if value > brute + 1e-12:
+                    brute, winners = value, [sset]
+                elif abs(value - brute) <= 1e-12:
+                    winners.append(sset)
             res = flx.scan(
                 coords=coords,
                 adjacency=(row_ptr, col_idx),
@@ -113,6 +118,12 @@ def test_default_scan_finds_optimum_small_graph():
             )
             if abs(float(res["stats"]) - brute) > 1e-9 * max(1.0, brute):
                 failures.append((seed, hot, float(res["stats"]), brute))
+            elif brute > 0.0 and len(winners) == 1:
+                # The cluster too, when the maximum is unique (IA-35, tests A F14:
+                # only the statistic was compared).
+                want = sorted(int(i) + 1 for i in winners[0])
+                if sorted(res["area"]) != want:
+                    failures.append((seed, hot, sorted(res["area"]), want))
     assert not failures, (
         "default-configuration scan missed the maximum-likelihood cluster: "
         f"{failures[:5]} (scan_stats vs brute_force_stats)"
@@ -159,7 +170,7 @@ def test_default_scan_matches_unpruned_10x10():
                 enable_frame_ub_prune=False,
                 enable_center_ub_gating=False,
             )
-            if default["stats"] != exact["stats"]:
+            if default["stats"] != exact["stats"] or default["area"] != exact["area"]:
                 diverged.append((seed, ct, default["stats"], exact["stats"]))
     assert not diverged, f"default scan != exact scan: {diverged}"
 

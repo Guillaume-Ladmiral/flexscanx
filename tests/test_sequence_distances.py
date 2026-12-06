@@ -79,10 +79,13 @@ class TestSeqDistHamming:
         assert np.allclose(np.diag(D), 0.0)
 
     def test_hamming_empty_sequences(self):
-        """Empty sequences (T=0) should have zero distance."""
+        """Empty sequences (T=0) are rejected: there is no position to compare.
+
+        IA-35 (tests B F12): the docstring said T=0 gives zero distance while the
+        body expected an unspecified ValueError.
+        """
         seqs = np.array([[], []])
-        with pytest.raises(ValueError):
-            # Can't reshape properly
+        with pytest.raises(ValueError, match=r"at least one time position \(T > 0\)"):
             seq_dist_hamming(seqs)
 
     def test_hamming_single_sequence(self):

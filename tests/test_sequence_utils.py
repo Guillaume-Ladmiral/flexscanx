@@ -10,7 +10,12 @@ from flexscanx.sequence import extract_sequences
 
 
 class TestExtractSequences:
-    """Tests for extract_sequences() function."""
+    """Tests for extract_sequences() function.
+
+    The fixtures are hand-made results without p-values, so these tests encode
+    every detected cluster with ``alpha=None``; the default significance filter
+    (IA-07) is tested in ``tests/test_fix20261123_sequences.py``.
+    """
 
     def test_extract_basic_hot(self):
         """Test basic extraction with HOT clusters only."""
@@ -22,7 +27,7 @@ class TestExtractSequences:
             ]
         }
 
-        seqs, ids = extract_sequences(result, area_ids=[1, 2, 3], include_type="hot")
+        seqs, ids = extract_sequences(result, area_ids=[1, 2, 3], include_type="hot", alpha=None)
 
         assert seqs.shape == (3, 3)  # 3 areas, 3 time points
         assert list(ids) == [1, 2, 3]
@@ -44,7 +49,7 @@ class TestExtractSequences:
             ]
         }
 
-        seqs, ids = extract_sequences(result, area_ids=[1, 2, 3], include_type="both")
+        seqs, ids = extract_sequences(result, area_ids=[1, 2, 3], include_type="both", alpha=None)
 
         assert seqs.shape == (3, 3)
 
@@ -65,7 +70,7 @@ class TestExtractSequences:
             ]
         }
 
-        seqs, ids = extract_sequences(result, area_ids=[1, 2], include_type="cold")
+        seqs, ids = extract_sequences(result, area_ids=[1, 2], include_type="cold", alpha=None)
 
         # HOT at t=0 is ignored
         assert list(seqs[0]) == [0, 0, -1]  # Area 1: only COLD at t=2
@@ -75,7 +80,7 @@ class TestExtractSequences:
         """Test automatic extraction of all area IDs."""
         result = {"per_time": [{"area": [5, 10], "type": "HOT"}, {"area": [3, 5], "type": "HOT"}]}
 
-        seqs, ids = extract_sequences(result, area_ids=None, include_type="hot")
+        seqs, ids = extract_sequences(result, area_ids=None, include_type="hot", alpha=None)
 
         # Should extract areas 3, 5, 10 (sorted)
         assert sorted(ids) == [3, 5, 10]
@@ -83,7 +88,7 @@ class TestExtractSequences:
         assert seqs.shape[1] == 2
 
     def test_extract_no_clusters(self):
-        """Test with time points that have no significant clusters."""
+        """Test with time points that have no detected cluster."""
         result = {
             "per_time": [
                 {"area": [1], "type": "HOT"},
@@ -92,7 +97,7 @@ class TestExtractSequences:
             ]
         }
 
-        seqs, ids = extract_sequences(result, area_ids=[1, 2], include_type="hot")
+        seqs, ids = extract_sequences(result, area_ids=[1, 2], include_type="hot", alpha=None)
 
         # t=1 should be all zeros
         assert np.all(seqs[:, 1] == 0)
@@ -103,7 +108,7 @@ class TestExtractSequences:
         """Test with area that never appears in clusters."""
         result = {"per_time": [{"area": [1], "type": "HOT"}, {"area": [1], "type": "HOT"}]}
 
-        seqs, ids = extract_sequences(result, area_ids=[1, 2, 3], include_type="hot")
+        seqs, ids = extract_sequences(result, area_ids=[1, 2, 3], include_type="hot", alpha=None)
 
         # Areas 2 and 3 never in clusters
         assert list(seqs[1]) == [0, 0]  # Area 2: all zeros
@@ -114,34 +119,34 @@ class TestExtractSequences:
         result = {"per_time": []}
 
         with pytest.raises(ValueError, match="must contain 'per_time'"):
-            extract_sequences(result, area_ids=[1, 2])
+            extract_sequences(result, area_ids=[1, 2], alpha=None)
 
     def test_extract_missing_per_time(self):
         """Test with missing per_time key."""
         result = {}
 
         with pytest.raises(ValueError, match="must contain 'per_time'"):
-            extract_sequences(result, area_ids=[1, 2])
+            extract_sequences(result, area_ids=[1, 2], alpha=None)
 
     def test_extract_invalid_include_type(self):
         """Test with invalid include_type parameter."""
         result = {"per_time": [{"area": [1], "type": "HOT"}]}
 
         with pytest.raises(ValueError, match="include_type must be"):
-            extract_sequences(result, include_type="invalid")
+            extract_sequences(result, include_type="invalid", alpha=None)
 
     def test_extract_no_areas_found(self):
         """Test when no areas appear in any clusters."""
         result = {"per_time": [{"area": None, "type": "HOT"}, {"area": [], "type": "HOT"}]}
 
         with pytest.raises(ValueError, match="No areas found"):
-            extract_sequences(result, area_ids=None)
+            extract_sequences(result, area_ids=None, alpha=None)
 
     def test_extract_preserves_order(self):
         """Test that area IDs are sorted consistently."""
         result = {"per_time": [{"area": [10, 5, 3], "type": "HOT"}]}
 
-        seqs, ids = extract_sequences(result, area_ids=[10, 5, 3])
+        seqs, ids = extract_sequences(result, area_ids=[10, 5, 3], alpha=None)
 
         # IDs should be sorted
         assert list(ids) == [3, 5, 10]
@@ -155,6 +160,6 @@ class TestExtractSequences:
         """Test output dtype is int8."""
         result = {"per_time": [{"area": [1, 2], "type": "HOT"}, {"area": [3], "type": "COLD"}]}
 
-        seqs, ids = extract_sequences(result, area_ids=[1, 2, 3])
+        seqs, ids = extract_sequences(result, area_ids=[1, 2, 3], alpha=None)
 
         assert seqs.dtype == np.int8

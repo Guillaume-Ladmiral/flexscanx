@@ -184,8 +184,6 @@ std::unique_ptr<Precompute> build_static(const std::vector<double> &x, const std
   pre->N = N;
   pre->K = K;
   pre->radius = radius;
-  pre->radius_sq =
-      std::isfinite(radius) ? (radius * radius) : std::numeric_limits<double>::infinity();
   pre->x = x;
   pre->y = y;
   pre->csr = csr;
@@ -212,8 +210,8 @@ std::unique_ptr<Precompute> build_static(const std::vector<double> &x, const std
   }
 
   pre->knn_idx.resize(pre->N);
-  pre->knn_dist.resize(pre->N);
   pre->knn_tie_at_boundary.assign(pre->N, 0);
+  pre->first_tied_prefix.assign(pre->N, 0);
   if (pre->refill_enabled) {
     pre->knn_idx_refill.resize(pre->N);
   }
@@ -243,7 +241,7 @@ std::unique_ptr<Precompute> build_static(const std::vector<double> &x, const std
     // The K-limited universe boundary falls inside a tied distance group when
     // the K-th and (K+1)-th nearest neighbours are exactly equidistant.  The
     // index tie-break then decides which one is admitted, so the admissible
-    // window set depends on the caller's row order (FXA-187).  A boundary
+    // window set depends on the caller's row order.  A boundary
     // beyond the radius cannot matter: both tied neighbours are excluded.
     auto flag_tie_at_boundary = [&](int c,
                                     const std::vector<std::pair<long double, int>> &neighbors) {
@@ -275,14 +273,19 @@ std::unique_ptr<Precompute> build_static(const std::vector<double> &x, const std
       // KNN via KD-tree (Euclidean distances held in long double to avoid overflow).
       kdt.knn(c, K_eff, topk);
       center_first(c, K_eff, topk);
-      // Save top-K in distance order; retain the historical squared-distance cache.
+      for (int k = 2; k < static_cast<int>(topk.size()); ++k) {
+        if (topk[k].first > pre->radius)
+          break;
+        if (topk[k].first == topk[k - 1].first) {
+          pre->first_tied_prefix[c] = k;
+          break;
+        }
+      }
+      // Save the top-K area indices in distance order.
       pre->knn_idx[c].clear();
-      pre->knn_dist[c].clear();
       pre->knn_idx[c].reserve((int)topk.size());
-      pre->knn_dist[c].reserve((int)topk.size());
       for (auto &p : topk) {
         pre->knn_idx[c].push_back(p.second);
-        pre->knn_dist[c].push_back(static_cast<float>(p.first * p.first));
       }
       if (pre->refill_enabled) {
         // Build only K + refill_extra neighbors for refill mode (avoid full N)

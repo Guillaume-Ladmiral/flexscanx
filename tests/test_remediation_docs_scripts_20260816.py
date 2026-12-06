@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 import flexscanx as flx
 
@@ -31,10 +35,15 @@ def test_api_reference_explains_radius_haversine_and_both_secondary_null_contrac
 
 
 def test_changelog_marks_the_mypy_scope_and_visit_once_claims_as_corrected():
+    # The condensed changelog must not repeat the retracted claims: the flexible
+    # enumeration can revisit cyclic subsets, and mypy covers a contract set only.
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert "mypy over the release-sanity contract set" in changelog
-    assert "Superseded by the 2026-06-17 ENUM-2 correction" in changelog
+    assert "visit-once" not in changelog.lower()
+    assert "exactly once" not in changelog
+    assert "mypy" not in changelog or "release-sanity contract set" in changelog
+    for release in ("v0.0.1", "v0.0.2", "v0.3.0", "v0.3.1", "v0.3.2", "v0.3.3", "v0.4.0"):
+        assert f"## {release} — " in changelog
 
 
 def test_docs_signature_gate_tracks_every_documented_signature_and_accepts_whitespace():
@@ -99,6 +108,39 @@ def test_script_cli_and_import_safety_contracts_are_explicit():
         assert "def main(" in text
         assert "--output" in text
         assert 'if __name__ == "__main__"' in text
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "perf_checks.py",
+        "quickcheck_ot.py",
+        "export_report.py",
+        "build_manhattan_breastcancer.py",
+        "build_manhattan_breastcancer_light.py",
+    ],
+)
+def test_scripts_answer_help_and_import_without_running(script, tmp_path):
+    """The behaviour behind the text checks above (IA-35, tests B F13): each script
+    has a working command line (``--help`` exits 0) and importing it under a name
+    other than ``__main__`` runs nothing."""
+    path = ROOT / "scripts" / script
+    helped = subprocess.run(
+        [sys.executable, str(path), "--help"], capture_output=True, text=True, timeout=300
+    )
+    assert helped.returncode == 0, helped.stderr
+    assert "usage:" in helped.stdout
+    driver = "import runpy, sys; runpy.run_path(sys.argv[1], run_name='imported')"
+    imported = subprocess.run(
+        [sys.executable, "-c", driver, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        cwd=tmp_path,
+    )
+    assert imported.returncode == 0, imported.stderr
+    assert imported.stdout == ""
+    assert list(tmp_path.iterdir()) == []  # no output files written
 
 
 def test_platform_neutral_powershell_contract_and_small_script_fixes_are_present():

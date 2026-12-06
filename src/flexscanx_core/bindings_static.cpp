@@ -99,16 +99,26 @@ void register_static_bindings(py::module_ &m) {
         info["refill_enabled"] = h->pre->refill_enabled;
         info["has_refill_data"] = h->pre->refill_enabled && !h->pre->knn_idx_refill.empty();
         // Centers whose K-th and (K+1)-th neighbours are exactly equidistant
-        // (FXA-187): their universe is resolved by area index, so results can
+        //: their universe is resolved by area index, so results can
         // depend on the input row order.
         info["knn_tie_boundary_centers"] = h->pre->knn_tie_boundary_count();
+        int tied_centers = 0, first_prefix = 0;
+        for (int prefix : h->pre->first_tied_prefix) {
+          if (prefix > 0) {
+            ++tied_centers;
+            if (first_prefix == 0 || prefix < first_prefix)
+              first_prefix = prefix;
+          }
+        }
+        info["circular_tie_interior_centers"] = tied_centers;
+        info["circular_first_tied_prefix"] = first_prefix;
         return info;
       },
       py::arg("handle"));
 
-  // Debug/verification binding (U-6, 2026-09-07): the effective universe the
-  // scan cores see for one center, after the K limit, radius, refill and the
-  // optional exclusion mask -- exactly what build_universe (flexible) and
+  // Debug/verification binding: the effective universe the
+  // scan cores see for one center, after the K limit, radius and the optional
+  // exclusion mask (never refilled) -- exactly what build_universe (flexible) and
   // build_knn_order (circular) produce.  Indices are 0-based.  Not part of the
   // public inference surface; used to compare the engine against independent
   // enumeration references on tie-laden geometry.
@@ -139,13 +149,19 @@ void register_static_bindings(py::module_ &m) {
           if (in_universe[i])
             flexible.push_back(i);
         std::vector<int> order;
-        std::vector<double> order_dist2;
-        build_knn_order(pre, center, mask_ptr, order, order_dist2);
+        build_knn_order(pre, center, mask_ptr, order);
+        std::vector<double> distances, squared;
+        for (int i : order) {
+          const long double distance = coordinate_distance(pre, center, i);
+          distances.push_back(static_cast<double>(distance));
+          squared.push_back(static_cast<double>(distance * distance));
+        }
         py::dict out;
         out["center"] = center;
         out["flexible"] = flexible;
         out["circular_order"] = order;
-        out["circular_dist2"] = order_dist2;
+        out["circular_dist"] = distances;
+        out["circular_dist2"] = squared;
         return out;
       },
       py::arg("handle"), py::arg("center"), py::arg("excluded") = py::none());

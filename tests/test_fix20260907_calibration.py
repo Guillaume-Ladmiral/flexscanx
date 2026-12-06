@@ -80,7 +80,15 @@ def test_calibrate_llr_threshold_handle_accepts_matching_knn_mode(isolated_cache
         n_sims=3,
         knn_mode="K_REFILL",
     )
-    assert set(out) == {"tau", "mu", "sigma", "alpha", "n_sims"}
+    assert set(out) == {
+        "tau",
+        "mu",
+        "sigma",
+        "alpha",
+        "alpha_attainable",
+        "n_sims",
+        "clustersize_effective",
+    }
 
 
 def test_calibrate_llr_threshold_handle_rejects_explicit_refill_force_like_scan(
@@ -145,6 +153,9 @@ def _calibrate(seed: int = 5) -> dict:
         K=6,
         clustersize=3,
         n_sims=8,
+        # alpha * (n_sims + 1) >= 1, so a finite level-alpha threshold exists and
+        # is cached; at alpha=0.05 eight replicates admit none (IA-01).
+        alpha=0.2,
         seed=seed,
     )
 
@@ -198,7 +209,14 @@ def test_key_replacement_in_a_permissive_directory_does_not_poison_the_threshold
     payload = json.loads(cache_file.read_text(encoding="utf-8"))
     (key,) = payload["entries"].keys()
     attacker_secret = os.urandom(32)
-    forged = {"tau": -1.0, "mu": 0.0, "sigma": 1.0, "alpha": 0.05, "n_sims": 8}
+    forged = {
+        "tau": -1.0,
+        "mu": 0.0,
+        "sigma": 1.0,
+        "alpha": 0.2,
+        "alpha_attainable": 1 / 9,
+        "n_sims": 8,
+    }
     payload["entries"][key] = {
         "value": forged,
         "hmac": _cache_entry_digest(key, forged, attacker_secret),
@@ -230,9 +248,15 @@ def test_directory_owned_by_another_user_is_refused_not_used(isolated_cache, mon
     assert result["n_sims"] == 8
     assert not (isolated_cache / "calibration_cache.json").exists()
     assert not (isolated_cache / "calibration_cache.json.key").exists()
-    # Warned once per directory per process, not on every call.
-    _calibrate()
     assert sum("not owned by the current user" in str(w.message) for w in record) == 1
+    # Warned once per directory per process, not on every call.  The second call
+    # must itself be watched; it used to run outside any capture (IA-35, FX-26).
+    with warnings.catch_warnings(record=True) as again:
+        warnings.simplefilter("always")
+        _calibrate()
+    assert [
+        str(w.message) for w in again if "not owned by the current user" in str(w.message)
+    ] == []
 
 
 # ---------------------------------------------------------------------------

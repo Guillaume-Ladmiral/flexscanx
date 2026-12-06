@@ -1,3 +1,4 @@
+#include "algorithms/gating.hpp"
 #include "algorithms/scheduler.hpp"
 #include "bindings_scan_internal.hpp"
 
@@ -26,7 +27,7 @@ namespace flexscanx_pybind {
 namespace {
 
 // Cooperative interrupt poll installed into ScanSettings::interrupt_poll for the
-// duration of one ScanSlice call (FXA-188 / D6).  Only the thread that entered
+// duration of one ScanSlice call.  Only the thread that entered
 // the binding may run Python signal handlers (PyErr_CheckSignals is a no-op on
 // other threads), so worker threads return immediately.  The owning thread
 // reacquires the GIL at most every 50 ms; a pending KeyboardInterrupt becomes a
@@ -84,15 +85,19 @@ ScanSettings parse_scan_settings(py::dict settings) {
   return st;
 }
 
-std::vector<int> parse_priority_centers(py::dict settings) {
+std::vector<int> parse_priority_centers(py::dict settings, int N) {
   std::vector<int> priority;
   if (!settings.contains("priority_centers"))
     return priority;
   auto values = settings[py::str("priority_centers")].cast<std::vector<int>>();
   priority.reserve(values.size());
   for (int value : values) {
-    if (value > 0)
-      priority.push_back(value - 1);
+    // 1-based area IDs; reject 0 or a negative value (a 0-based slip) rather than
+    // silently turn the request into a no-op.
+    if (value < 1 || value > N)
+      throw py::value_error("priority_centers must be 1-based area IDs in [1, " +
+                            std::to_string(N) + "], got " + std::to_string(value));
+    priority.push_back(value - 1);
   }
   return priority;
 }
@@ -107,11 +112,19 @@ void build_pre_gating_cache(ScanExecutionContext &ctx, const std::vector<int> &p
   const auto &observed = *ctx.observed;
   const auto &expected = *ctx.expected;
   if (ctx.model == "POISSON") {
+    double nG0 = 0.0;
+    double mG0 = 0.0;
+    for (size_t i = 0; i < observed.size(); ++i) {
+      nG0 += observed[i];
+      mG0 += expected[i];
+    }
+    // Same null mean as GatingProvider: relative to the total under MULTINOMIAL.
+    const long double scale = poisson_gate_scale(nG0, mG0, ctx.scan_settings);
     ctx.pre_gating.pv_hot.resize(observed.size());
     ctx.pre_gating.pv_cold.resize(observed.size());
     for (size_t i = 0; i < observed.size(); ++i) {
-      ctx.pre_gating.pv_hot[i] = poisson_middle_p_upper(observed[i], expected[i]);
-      ctx.pre_gating.pv_cold[i] = poisson_middle_p_lower(observed[i], expected[i]);
+      ctx.pre_gating.pv_hot[i] = poisson_middle_p_upper(observed[i], expected[i] * scale);
+      ctx.pre_gating.pv_cold[i] = poisson_middle_p_lower(observed[i], expected[i] * scale);
     }
     ctx.have_pre_gating = true;
     return;
@@ -222,8 +235,7 @@ ScanExecutionContext prepare_scan_execution(PreHandle *handle, const std::vector
   ctx.observed = &observed;
   ctx.expected = &expected;
   ctx.scan_settings = parse_scan_settings(settings);
-  ctx.model = settings.contains("model") ? settings[py::str("model")].cast<std::string>()
-                                         : std::string("POISSON");
+  ctx.model = scan_model(settings);
   ctx.scanmethod = settings.contains("scanmethod")
                        ? settings[py::str("scanmethod")].cast<std::string>()
                        : std::string("FLEXIBLE");
@@ -232,7 +244,6 @@ ScanExecutionContext prepare_scan_execution(PreHandle *handle, const std::vector
   ctx.clustertype = settings.contains("clustertype")
                         ? settings[py::str("clustertype")].cast<std::string>()
                         : std::string("HOT");
-  to_upper(ctx.model);
   to_upper(ctx.scanmethod);
   to_upper(ctx.stattype);
   to_upper(ctx.clustertype);
@@ -270,7 +281,19 @@ ScanExecutionContext prepare_scan_execution(PreHandle *handle, const std::vector
     }
   }
   ctx.hot = (ctx.clustertype == "HOT");
-  auto priority = parse_priority_centers(settings);
+  // The null model is resolved before the gate cache: the RESTRICTED Poisson gate
+  // uses the area's mean under that null.
+  ctx.rantype =
+      settings.contains("rantype")
+          ? settings[py::str("rantype")].cast<std::string>()
+          : (ctx.model == "BINOMIAL" ? std::string("BINOMIAL") : std::string("MULTINOMIAL"));
+  to_upper(ctx.rantype);
+  if ((ctx.model == "POISSON" && ctx.rantype != "MULTINOMIAL" && ctx.rantype != "POISSON") ||
+      (ctx.model == "BINOMIAL" && ctx.rantype != "BINOMIAL"))
+    throw py::value_error("rantype is invalid for the selected model");
+  ctx.scan_settings.gate_relative_to_total =
+      (ctx.model == "POISSON" && ctx.rantype == "MULTINOMIAL");
+  auto priority = parse_priority_centers(settings, handle->pre->N);
   build_pre_gating_cache(ctx, priority);
   ctx.center_order = build_center_order(ctx, priority);
   warn_on_sparse_radius(ctx);
@@ -285,18 +308,11 @@ ScanExecutionContext prepare_scan_execution(PreHandle *handle, const std::vector
   ctx.simcount = settings.contains("simcount") ? settings[py::str("simcount")].cast<int>() : 0;
   if (ctx.simcount < 0)
     throw py::value_error("simcount must be >= 0");
-  ctx.rantype =
-      settings.contains("rantype")
-          ? settings[py::str("rantype")].cast<std::string>()
-          : (ctx.model == "BINOMIAL" ? std::string("BINOMIAL") : std::string("MULTINOMIAL"));
-  to_upper(ctx.rantype);
-  if ((ctx.model == "POISSON" && ctx.rantype != "MULTINOMIAL" && ctx.rantype != "POISSON") ||
-      (ctx.model == "BINOMIAL" && ctx.rantype != "BINOMIAL"))
-    throw py::value_error("rantype is invalid for the selected model");
   if (ctx.rantype == "POISSON") {
     for (double value : expected) {
       if (!poisson_mean_supported(value))
-        throw py::value_error("Poisson mean exceeds the supported int range");
+        throw py::value_error("Poisson mean exceeds the supported int range (largest accepted "
+                              "mean: INT_MAX - 12 sqrt(INT_MAX), about 2.1469e9)");
     }
   }
   if (ctx.simcount > 0 && ctx.rantype == "MULTINOMIAL") {
@@ -330,7 +346,7 @@ ScanExecutionContext prepare_scan_execution(PreHandle *handle, const std::vector
   if (ctx.secondary_null != "FULL" && ctx.secondary_null != "CONDITIONAL")
     throw py::value_error("secondary_null must be one of {'full', 'conditional'}");
   // Internal flag set only on the BOTH envelope's two one-sided sub-scans so the
-  // per-direction full-region null-max array is returned to Python (MC-3).
+  // per-direction full-region null-max array is returned to Python.
   ctx.emit_sim_max =
       settings.contains("_emit_sim_max") ? settings[py::str("_emit_sim_max")].cast<bool>() : false;
   std::string ratio_smoothing = settings.contains("ratio_smoothing")
@@ -345,43 +361,38 @@ ScanExecutionContext prepare_scan_execution(PreHandle *handle, const std::vector
   if (!ctx.use_eb)
     return ctx;
   if (ctx.model == "POISSON") {
-    std::vector<double> rates;
-    rates.reserve(observed.size());
-    double sum_inv_m = 0.0;
-    int count = 0;
-    double sum_m = 0.0;
-    double sum_n = 0.0;
+    // Fit in units of one positive exposure. The shape is dimensionless;
+    // convert the fitted prior rate back to the supplied exposure units.
+    long double unit = 0;
+    long double sum_m = 0, sum_n = 0, sum_inv_m = 0;
+    size_t count = 0;
     for (size_t i = 0; i < observed.size(); ++i) {
-      double m0 = expected[i];
-      int n0 = observed[i];
-      if (!(m0 > 0.0) || !std::isfinite(m0))
-        continue;
-      double ri = (double)n0 / m0;
-      if (!std::isfinite(ri))
-        continue;
-      rates.push_back(ri);
-      sum_inv_m += 1.0 / m0;
-      sum_m += m0;
-      sum_n += n0;
-      count++;
-    }
-    if (count >= 2 && sum_m > 0.0) {
-      double rbar = sum_n / sum_m;
-      double s2 = 0.0;
-      for (double value : rates) {
-        double diff = value - rbar;
-        s2 += diff * diff;
+      if (expected[i] > 0) {
+        if (unit == 0)
+          unit = expected[i];
+        const long double m = expected[i] / unit;
+        sum_m += m;
+        sum_n += observed[i];
+        sum_inv_m += 1.0L / m;
+        ++count;
       }
-      s2 /= (double)count;
-      double mean_inv_m = sum_inv_m / (double)count;
-      double mu_var_hat = s2 - rbar * mean_inv_m;
-      if (mu_var_hat > 0.0 && std::isfinite(mu_var_hat) && rbar > 0.0 && std::isfinite(rbar)) {
-        ctx.eb_a = (rbar * rbar) / mu_var_hat;
-        ctx.eb_b = rbar / mu_var_hat;
-        if (std::isfinite(ctx.eb_a) && std::isfinite(ctx.eb_b) && ctx.eb_a > 0.0 &&
-            ctx.eb_b > 0.0) {
-          ctx.eb_ok = true;
+    }
+    if (count >= 2 && sum_n > 0) {
+      const long double mean = sum_n / sum_m;
+      long double residual_ss = 0;
+      for (size_t i = 0; i < observed.size(); ++i) {
+        if (expected[i] > 0) {
+          const long double m = expected[i] / unit;
+          const long double diff = observed[i] / m - mean;
+          residual_ss += diff * diff;
         }
+      }
+      const long double variance = (residual_ss - mean * sum_inv_m) / count;
+      if (variance > 0) {
+        ctx.eb_a = mean * mean / variance;
+        ctx.eb_b = (mean / variance) * unit;
+        ctx.eb_ok =
+            ctx.eb_a > 0 && ctx.eb_b > 0 && std::isfinite(ctx.eb_a) && std::isfinite(ctx.eb_b);
       }
     }
   } else if (ctx.model == "BINOMIAL") {
@@ -691,6 +702,12 @@ std::vector<double> compute_scan_sim_max(ScanExecutionContext &ctx,
 
 } // namespace
 
+std::string scan_model(const py::dict &settings) {
+  auto model = settings.contains("model") ? settings["model"].cast<std::string>() : "POISSON";
+  to_upper(model);
+  return model;
+}
+
 py::dict execute_scan_slice(PreHandle *handle, const std::vector<int> &observed,
                             const std::vector<double> &expected, py::dict settings) {
   if (!handle || !handle->pre)
@@ -702,6 +719,22 @@ py::dict execute_scan_slice(PreHandle *handle, const std::vector<int> &observed,
         ", expected=" + std::to_string(expected.size()) + ")");
   }
   ScanExecutionContext ctx = prepare_scan_execution(handle, observed, expected, settings);
+  // Validate the secondary controls with the other settings, before the primary
+  // scan and its Monte Carlo run.
+  int secondary = settings.contains("secondary") ? settings[py::str("secondary")].cast<int>() : 0;
+  if (secondary < 0)
+    throw py::value_error("secondary must be >= 0");
+  double secondary_p_stop = settings.contains("secondary_p_stop")
+                                ? settings[py::str("secondary_p_stop")].cast<double>()
+                                : 1.0;
+  if (!std::isfinite(secondary_p_stop) || secondary_p_stop < 0.0 || secondary_p_stop > 1.0)
+    throw py::value_error("secondary_p_stop must be in [0,1]");
+  double secondary_stats_stop = settings.contains("secondary_stats_stop")
+                                    ? settings[py::str("secondary_stats_stop")].cast<double>()
+                                    : -std::numeric_limits<double>::infinity();
+  if (settings.contains("secondary_stats_stop") &&
+      (!std::isfinite(secondary_stats_stop) || secondary_stats_stop < 0.0))
+    throw py::value_error("secondary_stats_stop must be finite and non-negative");
   InterruptPoller poller;
   ctx.scan_settings.interrupt_poll = [&poller]() { poller(); };
   ClusterSelection primary_selection;
@@ -717,34 +750,20 @@ py::dict execute_scan_slice(PreHandle *handle, const std::vector<int> &observed,
   }
   std::vector<double> primary_sim_max = compute_scan_sim_max(ctx, nullptr, primary_selection);
   py::dict primary = assemble_scan_result(ctx, primary_selection, primary_sim_max);
-  // MC-3: only the PRIMARY's full-region null-max array feeds the BOTH combined
-  // two-sided null; the per-secondary copies were emitted but always stripped in
-  // _build_both_result. Gate emission off for the secondaries so we don't copy the
+  // Only the PRIMARY's full-region null-max array feeds the BOTH combined
+  // two-sided null (_build_both_result). Gate emission off for the secondaries so we don't copy the
   // (potentially large) array across the pybind boundary once per secondary. The
   // secondaries are still ranked against primary_sim_max below -- only the unused
   // attachment is suppressed.
   ctx.emit_sim_max = false;
-  int secondary = settings.contains("secondary") ? settings[py::str("secondary")].cast<int>() : 0;
-  if (secondary < 0)
-    throw py::value_error("secondary must be >= 0");
-  double secondary_p_stop = settings.contains("secondary_p_stop")
-                                ? settings[py::str("secondary_p_stop")].cast<double>()
-                                : 1.0;
-  if (!std::isfinite(secondary_p_stop) || secondary_p_stop < 0.0 || secondary_p_stop > 1.0)
-    throw py::value_error("secondary_p_stop must be in [0,1]");
-  double secondary_stats_stop = settings.contains("secondary_stats_stop")
-                                    ? settings[py::str("secondary_stats_stop")].cast<double>()
-                                    : -std::numeric_limits<double>::infinity();
-  if (settings.contains("secondary_stats_stop") &&
-      (!std::isfinite(secondary_stats_stop) || secondary_stats_stop < 0.0))
-    throw py::value_error("secondary_stats_stop must be finite and non-negative");
   std::vector<char> excluded(ctx.handle->pre->N, 0);
   for (int value : primary_selection.area)
     excluded[value] = 1;
   py::list secondaries;
   for (int i = 0; i < secondary; ++i) {
     // Secondary WINDOW SEARCH always excludes already-detected areas (non-overlap
-    // per DEF-STOP) -- this is correct regardless of secondary_null.
+    // as Otani & Takahashi define it) and uses only windows of the primary's own
+    // family (no circle with a gap, no refill) -- regardless of secondary_null.
     auto selection = route_scan(ctx, observed, &excluded, nullptr,
                                 ctx.have_pre_gating ? &ctx.pre_gating : nullptr);
     if (selection.area.empty())
@@ -752,11 +771,12 @@ py::dict execute_scan_slice(PreHandle *handle, const std::vector<int> &observed,
     if (std::isfinite(secondary_stats_stop) && !(selection.stats > secondary_stats_stop))
       break;
     // Only the NULL DISTRIBUTION the secondary is ranked against depends on the
-    // switch. "FULL" (paper-faithful, DEF-STOP) ranks each secondary against the
+    // switch. "FULL" (paper-faithful) ranks each secondary against the
     // same unconditional full-region null already computed for the primary, so
     // its p-value is "as if it were the primary cluster". "CONDITIONAL" (prior
-    // behaviour) recomputes the null over only the non-overlapping windows, whose
-    // maxima are <= the full-region maxima -> anti-conservative secondary p-values.
+    // behaviour) recomputes the null over only those windows; the family is nested
+    // in the full one and the replicates are identical, so its maxima are <= the
+    // full-region maxima -> anti-conservative secondary p-values.
     py::dict assembled;
     if (ctx.secondary_null == "CONDITIONAL") {
       std::vector<double> sim_max_secondary = compute_scan_sim_max(ctx, &excluded, selection);

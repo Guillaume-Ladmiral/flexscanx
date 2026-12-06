@@ -7,7 +7,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import flexscanx.sequence.analysis as sequence_analysis
 from flexscanx.sequence import seq_entropy, seq_freq, seq_trans
 
 
@@ -138,6 +137,14 @@ class TestSeqTrans:
         row_sums = trans.sum(axis=1)
         assert np.allclose(row_sums[row_sums > 0], 1.0)
 
+        # The rates themselves, counted by hand from the comments above (IA-35,
+        # tests B F11): from 0: 0->-1 once, 0->0 once, 0->1 twice; from 1: 1->0
+        # three times, 1->1 once; from -1: -1->-1 once.
+        order = [-1, 0, 1]
+        got = trans.loc[order, order].to_numpy()
+        want = np.array([[1.0, 0.0, 0.0], [0.25, 0.25, 0.5], [0.0, 0.75, 0.25]])
+        assert np.allclose(got, want)
+
     def test_trans_unnormalized(self):
         """Test transition counts (unnormalized)."""
         seqs = np.array([[0, 1, 1, 0], [0, 1, 0, 0]])
@@ -183,9 +190,11 @@ class TestSeqTrans:
 
         trans = seq_trans(seqs, lag=2, normalize=True)
 
-        # No transitions possible with lag=2 for length 2
-        # Should return empty/zero matrix
-        assert trans.shape[0] == trans.shape[1]
+        # No transitions possible with lag=2 for length 2: an all-zero matrix
+        # over the observed states (IA-35, tests B F6: a square shape alone held
+        # for any output).
+        assert list(trans.index) == [0, 1] and list(trans.columns) == [0, 1]
+        assert np.array_equal(trans.to_numpy(), np.zeros((2, 2)))
 
     def test_trans_rejects_non_integer_coded_states(self):
         with pytest.raises(ValueError, match="integer-coded states"):
@@ -195,22 +204,25 @@ class TestSeqTrans:
         with pytest.raises(ValueError, match="lag must be an integer"):
             seq_trans(np.array([[0, 1], [1, 0]]), lag=1.5)
 
-    def test_trans_sparse_integer_codes_do_not_allocate_by_label_span(self, monkeypatch):
-        original_full = sequence_analysis.np.full
+    def test_trans_sparse_integer_codes_do_not_allocate_by_label_span(self):
+        # The guard used to patch np.full, which seq_trans no longer calls, so it
+        # could not fire (IA-35, tests B F1).  A label span of 2**62 makes any
+        # allocation by span impossible, and the traced peak bounds what is used.
+        import tracemalloc
 
-        def guarded_full(shape, *args, **kwargs):
-            if isinstance(shape, int) and shape > 1000:
-                raise AssertionError("state lookup allocated by numeric label span")
-            return original_full(shape, *args, **kwargs)
+        big = 2**62
+        seqs = np.array([[0, big], [big, 0]], dtype=np.int64)
+        tracemalloc.start()
+        try:
+            trans = seq_trans(seqs, normalize=False)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
 
-        monkeypatch.setattr(sequence_analysis.np, "full", guarded_full)
-        seqs = np.array([[0, 1_000_000], [1_000_000, 0]], dtype=np.int64)
-
-        trans = seq_trans(seqs, normalize=False)
-
-        assert list(trans.index) == [0, 1_000_000]
-        assert trans.loc[0, 1_000_000] == 1.0
-        assert trans.loc[1_000_000, 0] == 1.0
+        assert peak < 10_000_000
+        assert list(trans.index) == [0, big]
+        assert trans.loc[0, big] == 1.0
+        assert trans.loc[big, 0] == 1.0
 
 
 class TestSeqEntropy:
@@ -246,11 +258,13 @@ class TestSeqEntropy:
         # Position 0: all same (0) → entropy ≈ 0
         assert np.isclose(ent[0], 0.0)
 
-        # Position 1: 2 states (1,1,0,0) → entropy > 0
-        assert ent[1] > 0
+        # Position 1: 2 states (1,1,0,0) → exactly 1 bit
+        assert np.isclose(ent[1], 1.0)
 
-        # Position 2: 2 states (1,0,0,0) → entropy > 0 but < position 1
-        assert ent[2] > 0
+        # Position 2: 2 states (1,0,0,0) → -(1/4 log2 1/4 + 3/4 log2 3/4) bits, below
+        # position 1 (IA-35, tests B F11: only "> 0" was checked)
+        assert np.isclose(ent[2], -(0.25 * np.log2(0.25) + 0.75 * np.log2(0.75)))
+        assert ent[2] < ent[1]
 
     def test_entropy_base_e(self):
         """Test entropy with base e (nats)."""
@@ -339,8 +353,12 @@ class TestIntegration:
 
         # Test frequency
         freq = seq_freq(seqs, top_n=5)
-        assert len(freq) <= 5
-        assert freq["count"].sum() <= 10
+        # The never-in-cluster pattern occurs twice, every other pattern once
+        # (IA-35, tests B F11: "count.sum() <= 10" held for any ten rows).
+        assert len(freq) == 5
+        assert freq.loc[0, "sequence"] == (0, 0, 0, 0, 0, 0)
+        assert list(freq["count"]) == [2.0, 1.0, 1.0, 1.0, 1.0]
+        assert np.isclose(freq["proportion"].sum(), 0.6)
 
         # Test transitions
         trans = seq_trans(seqs, lag=1, normalize=True)

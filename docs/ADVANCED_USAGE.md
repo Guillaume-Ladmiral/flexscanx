@@ -1,7 +1,7 @@
 # Advanced Usage
 
 <!-- BEGIN GENERATED: maintained_last_updated -->
-**Last Updated:** 2026-11-08
+**Last Updated:** 2026-12-07
 <!-- END GENERATED: maintained_last_updated -->
 
 Practical guidance for the parts of `flexscanx` that are useful after the first successful run:
@@ -39,7 +39,6 @@ plotting/export, and performance/diagnostic switches.
   cdist = seq_dist_hamming(sequences, condensed=True)
   # Expand when needed: from scipy.spatial.distance import squareform; full = squareform(cdist)
   ```
-- `seq_dist_gower` was removed in v0.0.1b — use `seq_dist_hamming` directly for categorical sequences (the two are equivalent for discrete states).
 
 ## Enumerating And Exporting Clusters
 
@@ -52,7 +51,7 @@ plotting/export, and performance/diagnostic switches.
 
 - `scan_from_geodataframe()` is the shortest path when your cluster IDs should remain in `id_col` space.
 - `queen_adjacency()` and `rook_adjacency()` are the adjacency-first path for polygon workflows. Both evaluate their documented geometric predicate with shapely (queen: touch at any point; rook: shared boundary of non-zero length), so the graph does not change with the presence of libpysal; `csr_from_pysal()` remains available for a libpysal `W` built with libpysal's vertex-based rules.
-- `csr_from_dense()` validates that the matrix is square, contains only `0`/`1` entries, and is symmetric; weighted, negative, `NaN` or string entries and asymmetric input raise `ValueError` naming the offending positions (weights used to be silently binarised, and asymmetric input used to produce silently wrong results).
+- `csr_from_dense()` validates that the matrix is square, contains only `0`/`1` entries, and is symmetric; weighted, negative, `NaN` or string entries and asymmetric input raise `ValueError` naming the offending positions.
 - If you are starting from raw polygons and want a worked example, use [Manhattan_Breast_Cancer.qmd](../vignettes/workflows/Manhattan_Breast_Cancer.qmd).
 - If you want to compare adjacency choices, use [contiguity_queen_vs_rook.qmd](../vignettes/workflows/contiguity_queen_vs_rook.qmd).
 
@@ -63,14 +62,14 @@ plotting/export, and performance/diagnostic switches.
 - **POISSON**: pass `expected=` (positive floats). Do not pass `population=`.
 - **BINOMIAL**: pass `population=` (positive integer trial counts). Do not pass `expected=`.
 
-Passing `expected=` for BINOMIAL (the old behaviour) now raises a clear `ValueError`.
+Passing `expected=` for BINOMIAL raises a `ValueError`.
 The calibration cache key is keyed on the effective `rantype`, so `rantype=None` and
 `rantype="MULTINOMIAL"` share the same cache entry for POISSON — no duplicate simulations.
 
 ## Visualization And Reports
 
 - The plotting helpers in `flexscanx.plotting` cover primary-cluster maps, BOTH-mode side-by-side views, all-cluster grids, and overlay plots.
-- **`flexscanx.export_cluster_report()`** is now available at the root namespace (previously accessible only via `flexscanx.report.export_cluster_report`). It builds a one-page map-plus-summary report in HTML, PDF, or PNG format.
+- **`flexscanx.export_cluster_report()`** builds a one-page map-plus-summary report in HTML, PDF, or PNG format.
   - Requires `matplotlib` — install with `pip install flexscanx[plot]`.
   - Requires `geopandas` — install with `pip install flexscanx[geo]`.
   - A clear `ImportError` is raised if either is missing, not a cryptic `AttributeError`.
@@ -82,7 +81,7 @@ The calibration cache key is keyed on the effective `rantype`, so `rantype=None`
 ## Performance And Diagnostics
 
 - `K` controls the candidate horizon; `clustersize` controls the maximum admissible cluster size. They are not interchangeable.
-- `knn_mode="K_REFILL"` is the default graph search mode; `K_FIXED` is useful when you want deterministic top-K without refill.
+- `knn_mode="K_REFILL"` is the default graph search mode and gives the same results as `K_FIXED`: every window, primary or secondary, lies within the centre's deterministic top-K neighbours, and an area excluded from a secondary search is never replaced by a farther one. `K_REFILL` precomputes an extended neighbour list, kept for compatibility.
 - `debug_prune=True` emits one concise per-scan diagnostic line from the core.
 - When numba is installed (`pip install flexscanx[jit]`), `silhouette_graph` and
   `dunn_graph` use a JIT-compiled BFS, and `boundary_contrast` uses a

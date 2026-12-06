@@ -18,7 +18,15 @@ __all__ = [
 ]
 
 
+def _reject_bool(value: Any, name: str) -> None:
+    # True/False would pass float() as 1.0/0.0; the scan-side validators and the
+    # report's figsize check reject them, so the plotting ones do too.
+    if isinstance(value, bool) or type(value).__name__ == "bool_":
+        raise ValueError(f"{name} must be a real number, got {value!r}")
+
+
 def _validate_probability(value: Any, name: str) -> float:
+    _reject_bool(value, name)
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -31,6 +39,7 @@ def _validate_probability(value: Any, name: str) -> float:
 
 
 def _validate_nonnegative_finite(value: Any, name: str) -> float:
+    _reject_bool(value, name)
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -45,6 +54,7 @@ def _validate_nonnegative_finite(value: Any, name: str) -> float:
 def _validate_optional_finite(value: Any | None, name: str) -> float | None:
     if value is None:
         return None
+    _reject_bool(value, name)
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -206,7 +216,7 @@ def _ensure_cmaps(
 
 
 def _cluster_area_ids(gdf: Any, id_col: str, clusters: Sequence[Sequence[int]]) -> list[int]:
-    """Return ``gdf[id_col]`` as integer area IDs for a membership plot (FXA-195).
+    """Return ``gdf[id_col]`` as integer area IDs for a membership plot.
 
     Integers and their decimal string form convert; any other value raises a
     ``ValueError`` naming the column, row and value (``helpers._integer_area_ids``).
@@ -287,7 +297,7 @@ def plot_cluster_membership(
 
     sel = set(int(v) for v in clus)
     # membership is 1 if geometry's id is in cluster else 0; a non-integer identifier
-    # column or a cluster entirely absent from the geodata is an error (FXA-195)
+    # column or a cluster entirely absent from the geodata is an error
     gdf["_area_id"] = _cluster_area_ids(gdf, id_col, [clus])
     gdf["InCluster"] = [int(area_id in sel) for area_id in gdf["_area_id"]]
 
@@ -403,8 +413,14 @@ def plot_all_both_clusters(
     overlay=True: overlay union of HOT and union of COLD on a single axis (different colors).
     overlay=False: two subplots (HOT union on left, COLD union on right).
 
-    significance_alpha: if not None, only tested clusters with p <= alpha are
-    included in the union. Clusters without p-values are shown only when it is None.
+    significance_alpha: if not None, only clusters whose TWO-SIDED p-value is
+    <= alpha are drawn: the BOTH envelope primary and its secondaries, which the
+    package ranks against the combined two-sided null (the inference-bearing
+    values; see ``summarize_result``). They are drawn in the colour of
+    ``primary_type``. The HOT and COLD sub-results carry only one-sided
+    directional p-values, which are diagnostics and never decide significance
+    here; with ``significance_alpha=None`` the union of every HOT and every COLD
+    branch cluster is drawn instead, without any significance claim.
     """
     dpi = validate_integer_parameter(dpi, "dpi", minimum=1)
     alpha_hot = _validate_probability(alpha_hot, "alpha_hot")
@@ -417,11 +433,12 @@ def plot_all_both_clusters(
     if not isinstance(result_both, dict) or result_both.get("type") != "BOTH":
         raise ValueError("result_both must be a BOTH result (type=='BOTH')")
 
-    def _union_area(d: dict) -> list:
+    def _union_area(d: dict, *, filtered: bool) -> list:
         areas: set[int] = set()
 
-        # Helper to decide if a cluster passes the significance filter
         def _pass(cl: dict) -> bool:
+            if not filtered:
+                return True
             return _passes_pvalue_threshold(cl.get("pval"), significance_alpha)
 
         if isinstance(d, dict) and "area" in d and _pass(d):
@@ -435,8 +452,19 @@ def plot_all_both_clusters(
     cold = result_both.get("cold")
     if not isinstance(hot, dict) or not isinstance(cold, dict):
         raise ValueError("result_both must contain HOT and COLD result dictionaries")
-    union_hot = {"area": _union_area(hot)}
-    union_cold = {"area": _union_area(cold)}
+    if significance_alpha is None:
+        union_hot = {"area": _union_area(hot, filtered=False)}
+        union_cold = {"area": _union_area(cold, filtered=False)}
+    else:
+        # Significance is decided only from the envelope's two-sided p-values;
+        # the directional branches' one-sided values are diagnostics.
+        # Without an envelope there is no two-sided value, so nothing passes,
+        # exactly as untested clusters are excluded elsewhere.
+        primary = result_both.get("primary")
+        primary_type = str(result_both.get("primary_type", "")).upper()
+        envelope = _union_area(primary, filtered=True) if isinstance(primary, dict) else []
+        union_hot = {"area": envelope if primary_type == "HOT" else []}
+        union_cold = {"area": envelope if primary_type == "COLD" else []}
 
     if overlay:
         gdf_all = _ensure_gdf(geodata)
@@ -584,7 +612,7 @@ def choropleth(
         if is_zero_based:
             values.index = pd.RangeIndex(start=1, stop=len(values) + 1, step=1)
 
-    # keys are 1-based ids; a non-integer identifier column is reported by name (FXA-190)
+    # keys are 1-based ids; a non-integer identifier column is reported by name
     gdf["_area_id"] = _integer_area_ids(gdf, id_col)
     gdf = gdf.merge(
         values.rename("_val").to_frame(),
@@ -815,7 +843,7 @@ def plot_all_clusters(
 
     # Load geodata once and precompute integer area ids for efficient filtering; a
     # non-integer identifier column, or clusters entirely absent from the geodata,
-    # are errors rather than an empty map (FXA-195)
+    # are errors rather than an empty map
     gdf_all = _ensure_gdf(geodata)
     gdf_all["_area_id"] = _cluster_area_ids(
         gdf_all, id_col, [cl.get("area", []) for cl in clusters]

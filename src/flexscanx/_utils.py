@@ -10,6 +10,7 @@ import math
 import os
 import sys
 import warnings
+from decimal import Decimal
 from types import FrameType
 from typing import Any, Sequence
 
@@ -31,7 +32,7 @@ def warn_at_caller(message: str, category: type[Warning] = UserWarning) -> None:
 
     Library warnings are consumed by ``warnings`` filters keyed on the caller's
     module and by readers of the printed source line, so a fixed ``stacklevel``
-    that blames ``api.py`` is a defect whenever the call depth varies (FXA-173).
+    that blames ``api.py`` is a defect whenever the call depth varies.
     Walking the stack to the first frame outside ``flexscanx`` gives every entry
     point the right attribution without per-site arithmetic.
     """
@@ -179,7 +180,7 @@ def validate_float_parameter(value: object, name: str) -> float:
     Strings that are not numbers keep raising ``ValueError`` and non-numeric
     objects (lists, mappings, ``None``) keep raising ``TypeError``, exactly as
     ``float()`` does, so callers that catch one type specifically are unaffected;
-    only the message changes, and it now names the parameter (FXA-180).
+    only the message changes, and it now names the parameter.
     """
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be a real number, got {value!r}")
@@ -199,6 +200,16 @@ def validate_cluster_radius(value: Any) -> float:
     if radius < 0.0:
         raise ValueError(f"clusterradius must be non-negative or +inf, got {value}")
     return radius
+
+
+def _as_real_array(values: npt.ArrayLike, name: str) -> np.ndarray:
+    """Reject complex scalars before NumPy can discard imaginary components."""
+    raw = np.asarray(values)
+    if np.iscomplexobj(raw) or (
+        raw.dtype.kind == "O" and any(np.iscomplexobj(value) for value in raw.flat)
+    ):
+        raise ValueError(f"{name} must contain only real values")
+    return np.asarray(raw, dtype=np.float64)
 
 
 def validate_observed_array(observed: npt.ArrayLike, name: str = "observed") -> np.ndarray:
@@ -221,7 +232,7 @@ def validate_observed_array(observed: npt.ArrayLike, name: str = "observed") -> 
     ValueError
         If array contains NaN, Inf, or negative values
     """
-    arr = np.asarray(observed, dtype=np.float64)  # Use float to detect NaN/Inf first
+    arr = _as_real_array(observed, name)
     _validate_numeric_array_common(arr, name, allow_zero=True, allow_negative=False)
 
     # Count data must be integer-valued; reject silent truncation.
@@ -278,8 +289,24 @@ def validate_expected_array(
     ValueError
         If array contains NaN, Inf, or negative values (zero allowed when allow_zero=True)
     """
-    arr = np.asarray(expected, dtype=np.float64)
+    arr = _as_real_array(expected, name)
     _validate_numeric_array_common(arr, name, allow_zero=allow_zero, allow_negative=False)
+    # An extreme overall scale would erase the LLR silently: a total that
+    # overflows to inf, or a total so small that it is subnormal.  A single tiny
+    # value beside normal ones is legal; the global rate stays defined.
+    tiny = float(np.finfo(np.float64).tiny)
+    with np.errstate(over="ignore"):
+        total = float(np.sum(arr))
+    if not np.isfinite(total):
+        raise ValueError(
+            f"{name} values are too large: their total overflows; rescale them "
+            "(under the default multinomial null only their ratios matter)"
+        )
+    if 0.0 < total < tiny:
+        raise ValueError(
+            f"{name} values are too small: their total is subnormal (below {tiny:g}); "
+            "rescale them (under the default multinomial null only their ratios matter)"
+        )
     return arr
 
 
@@ -303,10 +330,26 @@ def validate_binomial_population(population: npt.ArrayLike, name: str = "populat
     ValueError
         If array contains non-integers or non-positive values
     """
-    arr = validate_expected_array(population, name=name, allow_zero=False)
+    raw = np.asarray(population)
+    arr = validate_expected_array(raw, name=name, allow_zero=False)
 
-    # Check for non-integer values
-    frac_mask = np.abs(arr - np.rint(arr)) > _OBSERVED_INTEGER_TOLERANCE
+    # Check against the supplied value before accepting its binary64 representation.
+    if raw.dtype.kind in "OUS":
+
+        def is_fractional(value, rounded):
+            if isinstance(value, bytes):
+                value = value.decode("ascii")
+            if isinstance(value, str):
+                value = Decimal(value)
+            return value != int(rounded)
+
+        frac_mask = np.fromiter(
+            (is_fractional(v, r) for v, r in zip(raw.flat, arr.flat)), dtype=bool, count=raw.size
+        ).reshape(raw.shape)
+    elif raw.dtype.kind == "f":
+        frac_mask = raw != np.floor(raw)
+    else:
+        frac_mask = arr != np.floor(arr)
     if np.any(frac_mask):
         frac_idx = np.where(frac_mask)[0].tolist()
         raise ValueError(
@@ -553,9 +596,9 @@ def _warn_on_tied_universe_boundary(core: Any, handle: Any, K: int) -> None:
     A K-nearest-neighbour universe has no labelling-independent definition when
     the K-th and (K+1)-th nearest neighbours are exactly equidistant; flexscanx
     resolves the tie by area index, so on a regular lattice the reported cluster,
-    statistic and p-value can change when the input rows are relabelled
-    (FXA-187).  The compiled core counts such centres at build time; making the
-    dependence discoverable is decision D4 of the 2026-09-07 remediation.
+    statistic and p-value can change when the input rows are relabelled.  The
+    compiled core counts such centres at build time, and this warning makes the
+    dependence visible.
     """
     try:
         description = core.DescribeStatic(handle)
@@ -610,7 +653,7 @@ def describe_static_handle(handle: Any) -> dict:
     capsule ``build_static()`` returns with a pybind11 ``TypeError`` naming the
     internal symbol.  That symbol is not part of the public contract, so the
     failure is translated into a ``ValueError`` that names the ``handle``
-    parameter instead (FXA-171).
+    parameter instead.
     """
     core = _require_core()
     if handle is None:
@@ -733,9 +776,8 @@ def ensure_static_handle(
                     f"static handle N mismatch: handle has N={handle_N}, "
                     f"observed length is N={int(N)}"
                 )
-        # The handle owns the geometry and the graph.  A caller-supplied graph can
-        # no longer take effect, so it is rejected rather than silently discarded
-        # (FXA-179), exactly as K, clusterradius and knn_mode already are.
+        # The handle owns the geometry and the graph.  A caller-supplied graph
+        # cannot take effect, so it is rejected rather than silently discarded.
         if coords is not None:
             raise ValueError(
                 "handle reuse is incompatible with a caller-supplied coords array; "

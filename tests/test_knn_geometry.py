@@ -32,7 +32,9 @@ def test_scan_geometry_knn_smoke():
         knn_mode="K_FIXED",
         simcount=0,
     )
-    assert isinstance(res, dict)
-    assert "area" in res and isinstance(res["area"], list)
-    # Center should be included
-    assert 5 in res["area"] or 4 in [a - 1 for a in res["area"]]
+    # The planted centre (0-based 4, 1-based 5) is the cluster on its own: its
+    # neighbours are at the overall mean.  (IA-35, tests A F10: the old check's two
+    # clauses were the same condition, and any cluster containing 5 passed.)
+    m = 5.0 * 52.0 / 45.0  # null mean of each area
+    assert res["area"] == [5]
+    assert res["stats"] == pytest.approx(12 * np.log(12 / m) + 40 * np.log(40 / (52 - m)))

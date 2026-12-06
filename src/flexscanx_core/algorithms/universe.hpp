@@ -14,8 +14,21 @@ inline long double coordinate_distance(const Precompute &pre, int c, int idx) {
   return std::hypot(dx, dy);
 }
 
-// Build a per-center KNN "universe" bitset that respects radius and excluded mask.
-// Refills up to K if pre.refill_enabled, otherwise uses top-K knn_idx.
+// Window families.  Every window, primary or
+// secondary, belongs to one family per centre: the centre's K nearest areas within the
+// radius (knn_idx, distance-sorted with the centre first).  Excluding the areas of
+// clusters already detected never admits a farther area.  A secondary cluster is
+// therefore always a window the primary could have chosen that avoids the detected
+// areas, so the secondary families are nested in the primary's: the default "full"
+// null gives a valid, conservative secondary p-value and, on identical replicates,
+// the conditional null's maxima never exceed the full-region maxima.
+//
+// K_REFILL's precomputed extended list is not consulted here: without exclusions its
+// first K entries equal knn_idx (both come from the same exact (distance, index)
+// ordering), and an exclusion never admits a farther area, so it changes no result.
+
+// Flexible universe of centre c: its K nearest areas within the radius, minus any
+// excluded area.
 inline void build_universe(const Precompute &pre, int c, const std::vector<char> *excluded,
                            std::vector<char> &in_universe) {
   const int N = pre.N;
@@ -23,110 +36,34 @@ inline void build_universe(const Precompute &pre, int c, const std::vector<char>
     in_universe.assign(N, 0);
   std::fill(in_universe.begin(), in_universe.end(), 0);
 
-  auto within_radius = [&](int idx) {
-    if (pre.radius < std::numeric_limits<double>::infinity()) {
-      return coordinate_distance(pre, c, idx) <= static_cast<long double>(pre.radius);
-    }
-    return true;
-  };
-
-  int added = 0;
-  if (pre.refill_enabled && !pre.knn_idx_refill.empty()) {
-    for (int idx : pre.knn_idx_refill[c]) {
-      if (!within_radius(idx))
-        continue;
-      if (excluded && (*excluded)[idx])
-        continue;
-      if (!in_universe[idx]) {
-        in_universe[idx] = 1;
-        if (++added >= pre.K)
-          break;
-      }
-    }
-  }
-  if (added < pre.K) {
-    const bool finite_radius = (pre.radius < std::numeric_limits<double>::infinity());
-    for (int k = 0; k < (int)pre.knn_idx[c].size(); ++k) {
-      int idx = pre.knn_idx[c][k];
-      // When a finite radius is active, recompute distance in extended precision to match
-      // the refill path and avoid cached-float boundary discrepancies at the radius edge.
-      if (finite_radius) {
-        const long double distance_value = coordinate_distance(pre, c, idx);
-        if (distance_value > static_cast<long double>(pre.radius))
-          break; // list is distance-sorted; no farther entry can be within radius
-      }
-      // No radius check needed when radius == inf (all entries are within range).
-      if (excluded && (*excluded)[idx])
-        continue;
-      if (!in_universe[idx]) {
-        in_universe[idx] = 1;
-        if (++added >= pre.K)
-          break;
-      }
-    }
+  const bool finite_radius = (pre.radius < std::numeric_limits<double>::infinity());
+  for (int idx : pre.knn_idx[c]) {
+    if (finite_radius && coordinate_distance(pre, c, idx) > static_cast<long double>(pre.radius))
+      break; // the list is distance-sorted; no farther entry is within the radius
+    if (excluded && (*excluded)[idx])
+      continue;
+    in_universe[idx] = 1;
   }
 }
 
-// Build an ordered KNN list for circular scanning. Refills first (if enabled), then top-K list.
-// Stops on radius overflow (lists are distance-sorted). Skips excluded indices. Avoids duplicates.
-// O(K) duplicate detection via thread-local bool vector (vs. O(K²) linear scan).
+// Circular order of centre c: the distance-ordered prefix of its K nearest areas
+// within the radius.  An excluded (detected) area ends the order: a window that
+// skipped it would not be a circle, and every window containing it overlaps a
+// detected cluster.  This is the same stop rule the RESTRICTED gate applies to a
+// failing area, and the one the vendored rflexscan applies to detected areas.
 inline void build_knn_order(const Precompute &pre, int c, const std::vector<char> *excluded,
-                            std::vector<int> &order, std::vector<double> &order_dist2) {
+                            std::vector<int> &order) {
   order.clear();
-  order_dist2.clear();
   order.reserve(pre.K);
-  order_dist2.reserve(pre.K);
 
-  // Thread-local membership bitvector; resized lazily, reset only for entries we wrote.
-  static thread_local std::vector<bool> in_order_tl;
-  if ((int)in_order_tl.size() < pre.N)
-    in_order_tl.assign(pre.N, false);
-
-  if (pre.refill_enabled && !pre.knn_idx_refill.empty()) {
-    for (int idx : pre.knn_idx_refill[c]) {
-      const long double distance_value = coordinate_distance(pre, c, idx);
-      if (pre.radius < std::numeric_limits<double>::infinity() &&
-          distance_value > static_cast<long double>(pre.radius))
-        break;
-      if (excluded && (*excluded)[idx])
-        continue;
-      if (in_order_tl[idx])
-        continue;
-      in_order_tl[idx] = true;
-      order.push_back(idx);
-      order_dist2.push_back(static_cast<double>(distance_value * distance_value));
-      if ((int)order.size() >= pre.K)
-        break;
-    }
+  const bool finite_radius = (pre.radius < std::numeric_limits<double>::infinity());
+  for (int idx : pre.knn_idx[c]) {
+    if (finite_radius && coordinate_distance(pre, c, idx) > static_cast<long double>(pre.radius))
+      break;
+    if (excluded && (*excluded)[idx])
+      break;
+    order.push_back(idx);
   }
-  if ((int)order.size() < pre.K) {
-    const bool finite_radius_ord = (pre.radius < std::numeric_limits<double>::infinity());
-    for (int k = 0; k < (int)pre.knn_idx[c].size() && (int)order.size() < pre.K; ++k) {
-      int idx = pre.knn_idx[c][k];
-      // Compute squared distance: extended precision when radius filtering is active
-      // (matches refill path); float cast acceptable otherwise (no radius check performed).
-      double d2;
-      if (finite_radius_ord) {
-        const long double distance_value = coordinate_distance(pre, c, idx);
-        if (distance_value > static_cast<long double>(pre.radius))
-          break; // list is distance-sorted; no farther entry can be within radius
-        d2 = static_cast<double>(distance_value * distance_value);
-      } else {
-        d2 = (double)pre.knn_dist[c][k];
-      }
-      if (excluded && (*excluded)[idx])
-        continue;
-      if (in_order_tl[idx])
-        continue;
-      in_order_tl[idx] = true;
-      order.push_back(idx);
-      order_dist2.push_back(d2);
-    }
-  }
-
-  // Reset only the entries we marked — O(K), not O(N).
-  for (int v : order)
-    in_order_tl[v] = false;
 }
 
 } // namespace flexscanx_core

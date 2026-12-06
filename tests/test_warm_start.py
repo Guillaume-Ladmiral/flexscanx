@@ -7,10 +7,37 @@ which final cluster is selected).
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import textwrap
+
 import numpy as np
 import pytest
 
 import flexscanx as flx
+
+
+def test_warm_started_series_keeps_dataframe_dependencies_lazy():
+    # Fresh interpreter: another test can legitimately have imported pandas.
+    program = textwrap.dedent("""
+        import sys
+        import flexscanx
+
+        settings = dict(
+            coords=[[0, 0], [1, 0]], adjacency=([0, 1, 2], [1, 0]),
+            observed=[[2, 7], [2, 5]], expected=[[1., 1.], [1., 1.]],
+            K=2, clustersize=1, clustertype="BOTH", simcount=0, seed=42,
+        )
+        plain = flexscanx.scan_series(**settings)
+        assert "pandas" not in sys.modules
+        warm = flexscanx.scan_series(**settings, warm_start=True)
+        assert "pandas" not in sys.modules
+        for a, b in zip(plain["per_time"], warm["per_time"]):
+            for direction in ("hot", "cold"):
+                assert a[direction]["area"] == b[direction]["area"]
+                assert a[direction]["stats"] == b[direction]["stats"]
+        """)
+    subprocess.run([sys.executable, "-c", program], check=True)
 
 
 def _grid_5x5():
@@ -72,7 +99,12 @@ def test_warm_start_produces_same_primary_cluster_as_cold_start():
         warm_start=True,
     )
 
+    assert result_warm["scan_settings"]["warm_start"] is True
     for t in range(T):
+        # Statistics too, not only the areas (IA-35, tests B F17).
+        assert result_cold["per_time"][t]["stats"] == pytest.approx(
+            result_warm["per_time"][t]["stats"], rel=1e-12
+        )
         cold_area = sorted(result_cold["per_time"][t]["area"])
         warm_area = sorted(result_warm["per_time"][t]["area"])
         assert cold_area == warm_area, (

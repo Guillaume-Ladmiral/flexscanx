@@ -6,19 +6,35 @@ Portions adapted from traminex (MIT License)
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
+from ..helpers import _passes_pvalue_threshold
 
-def _extract_clusters_for_timepoint(t_result: object) -> list[tuple[str, list[int]]]:
+
+def _extract_clusters_for_timepoint(
+    t_result: object, *, alpha: float | None = None
+) -> list[tuple[str, list[int]]]:
     """Normalize one time-slice result into (type, area_ids) cluster tuples.
 
     Supports:
     - single-direction result: {'area': [...], 'type': 'HOT'|'COLD', 'secondaries': [...]}
-    - BOTH envelope: {'hot': {...}, 'cold': {...}, ...}
+    - BOTH envelope: {'primary': {...}, 'primary_type': ..., 'hot': {...}, 'cold': {...}}
     - list of cluster dicts
+
+    With ``alpha`` set, only clusters whose p-value is ``<= alpha`` are returned;
+    a missing p-value (an untested ``simcount=0`` cluster) never passes.  A BOTH
+    slice is then judged only by its envelope primary and the envelope's
+    secondaries, whose p-values are two-sided; the directional ``hot``/``cold``
+    branches carry one-sided diagnostic values and are not used.
+    With ``alpha=None`` every detected cluster of both branches is returned.
     """
 
     out: list[tuple[str, list[int]]] = []
+
+    def _passes(cluster: dict) -> bool:
+        return alpha is None or _passes_pvalue_threshold(cluster.get("pval"), alpha)
 
     def _append_cluster(cluster: object, *, default_type: str | None = None) -> None:
         if not isinstance(cluster, dict):
@@ -35,7 +51,7 @@ def _extract_clusters_for_timepoint(t_result: object) -> list[tuple[str, list[in
             areas = [int(v) for v in areas_raw]
         except (TypeError, ValueError):
             areas = []
-        if areas:
+        if areas and _passes(cluster):
             out.append((ctype, areas))
 
         secondaries = cluster.get("secondaries")
@@ -53,18 +69,27 @@ def _extract_clusters_for_timepoint(t_result: object) -> list[tuple[str, list[in
                     sec_areas = [int(v) for v in sec_area_raw]
                 except (TypeError, ValueError):
                     sec_areas = []
-                if sec_areas:
+                if sec_areas and _passes(sec):
                     out.append((sec_type, sec_areas))
 
     if isinstance(t_result, dict):
         # Single-direction result.
         if "area" in t_result:
             _append_cluster(t_result, default_type=str(t_result.get("type", "")).upper())
-        # BOTH envelope.
-        if "hot" in t_result:
-            _append_cluster(t_result.get("hot"), default_type="HOT")
-        if "cold" in t_result:
-            _append_cluster(t_result.get("cold"), default_type="COLD")
+        is_both = str(t_result.get("type", "")).upper() == "BOTH" or (
+            "hot" in t_result or "cold" in t_result
+        )
+        if is_both and alpha is not None:
+            # Two-sided envelope only; without one nothing is tested, so nothing passes.
+            primary = t_result.get("primary")
+            if isinstance(primary, dict):
+                envelope_type = str(t_result.get("primary_type", "")).upper()
+                _append_cluster(dict(primary, type=envelope_type), default_type=envelope_type)
+        elif is_both:
+            if "hot" in t_result:
+                _append_cluster(t_result.get("hot"), default_type="HOT")
+            if "cold" in t_result:
+                _append_cluster(t_result.get("cold"), default_type="COLD")
     elif isinstance(t_result, (list, tuple)):
         for cluster in t_result:
             _append_cluster(cluster)
@@ -73,7 +98,11 @@ def _extract_clusters_for_timepoint(t_result: object) -> list[tuple[str, list[in
 
 
 def extract_sequences(
-    result: dict, area_ids: list[int] | None = None, include_type: str = "both"
+    result: dict,
+    area_ids: list[int] | None = None,
+    include_type: str = "both",
+    *,
+    alpha: float | None = 0.05,
 ) -> tuple[np.ndarray, list[int]]:
     """Extract cluster membership sequences from scan_series result.
 
@@ -96,6 +125,16 @@ def extract_sequences(
         - 'hot': code HOT=1, others=0
         - 'cold': code COLD=-1, others=0
         - 'both': code HOT=1, COLD=-1, none=0
+    alpha : float or None, default 0.05
+        Significance filter. Only clusters whose Monte Carlo p-value is
+        ``<= alpha`` (the package's rule, as in ``filter_significant_clusters``)
+        are encoded, primary and secondaries alike. A cluster without a p-value
+        (``simcount=0``) is untested and is not encoded. For a ``BOTH`` slice
+        only the envelope primary and its secondaries count, judged by their
+        two-sided p-values and coded by ``primary_type``; the one-sided
+        ``hot``/``cold`` diagnostics are ignored. ``alpha=None`` encodes every
+        detected cluster, tested or not, including both branches of a ``BOTH``
+        slice: the result then describes detected, not significant, clusters.
 
     Returns
     -------
@@ -128,18 +167,31 @@ def extract_sequences(
 
     Notes
     -----
-    - Areas that never appear in any cluster are included with all-zero sequences
-      if they are in the area_ids list, otherwise they are omitted.
+    - Areas that never appear in an encoded cluster are included with all-zero
+      sequences if they are in the area_ids list, otherwise they are omitted.
     - The function supports scan_series outputs for both single-direction and
       clustertype='BOTH' runs.
-    - If a time point has no significant clusters, the corresponding column will
-      be all zeros.
+    - With the default ``alpha``, a time point without a cluster at ``p <= alpha``
+      (including every untested ``simcount=0`` slice) gives an all-zero column.
+      Without ``area_ids``, a result in which no slice holds such a cluster
+      raises ``ValueError``.
 
-    Adapted from PROJECT_PY_TRAMINEX sequence handling utilities.
+    Adapted from traminex sequence handling utilities (traminex's project folder
+    was formerly named PROJECT_PY_TRAMINEX); traminex has no equivalent of this
+    function, so it has no parity target.
     """
     include_type = include_type.lower()
     if include_type not in ("hot", "cold", "both"):
         raise ValueError(f"include_type must be 'hot', 'cold', or 'both', got {include_type!r}")
+    if alpha is not None:
+        if isinstance(alpha, bool):
+            raise ValueError(f"alpha must be a number in [0,1] or None, got {alpha!r}")
+        try:
+            alpha = float(alpha)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"alpha must be a number in [0,1] or None, got {alpha!r}") from exc
+        if not math.isfinite(alpha) or not 0.0 <= alpha <= 1.0:
+            raise ValueError(f"alpha must be a number in [0,1] or None, got {alpha!r}")
 
     # Extract per-time cluster information
     per_time = result.get("per_time", [])
@@ -152,9 +204,16 @@ def extract_sequences(
     if area_ids is None:
         all_areas = set()
         for t_result in per_time:
-            for _, areas in _extract_clusters_for_timepoint(t_result):
+            for _, areas in _extract_clusters_for_timepoint(t_result, alpha=alpha):
                 all_areas.update(areas)
         if not all_areas:
+            if alpha is not None:
+                raise ValueError(
+                    f"No significant cluster areas (p <= {alpha:g}) in any time point. "
+                    "Clusters without a Monte Carlo p-value (simcount=0) are untested; "
+                    "pass alpha=None to encode every detected cluster, or pass area_ids "
+                    "to obtain all-zero sequences."
+                )
             raise ValueError("No areas found in any clusters across all time points")
         requested_area_ids = list(all_areas)
     else:
@@ -184,7 +243,7 @@ def extract_sequences(
     # conflict neutral regardless of list-form input ordering.
     direction_flags = np.zeros((N, T), dtype=np.int8)
     for t, t_result in enumerate(per_time):
-        for cluster_type, cluster_areas in _extract_clusters_for_timepoint(t_result):
+        for cluster_type, cluster_areas in _extract_clusters_for_timepoint(t_result, alpha=alpha):
             if cluster_type == "HOT":
                 flag = 1
             elif cluster_type == "COLD":

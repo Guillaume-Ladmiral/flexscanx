@@ -67,7 +67,8 @@ def test_calibration_cache_hits_and_misses_on_expected_fingerprint(monkeypatch, 
         K=3,
         clustersize=3,
         n_sims=5,
-        alpha=0.1,
+        # alpha * (n_sims + 1) >= 1: a finite threshold exists and is cached (IA-01).
+        alpha=0.2,
         seed=123,
     )
 
@@ -82,7 +83,15 @@ def test_calibration_cache_hits_and_misses_on_expected_fingerprint(monkeypatch, 
     # Different expected distribution (same sum): must miss cache.
     out3 = v.calibrate_llr_threshold(expected=expected_b, **common)
     assert len(calls) == 10
-    assert set(out3.keys()) == {"tau", "mu", "sigma", "alpha", "n_sims"}
+    assert set(out3.keys()) == {
+        "tau",
+        "mu",
+        "sigma",
+        "alpha",
+        "alpha_attainable",
+        "n_sims",
+        "clustersize_effective",
+    }
 
     payload = json.loads(cache_file.read_text(encoding="utf-8"))
     assert payload["__meta__"]["schema_version"] == v._CACHE_SCHEMA_VERSION
@@ -128,16 +137,33 @@ def test_calibration_multinomial_uses_observed_total_and_misses_cache(monkeypatc
         K=3,
         clustersize=3,
         n_sims=5,
-        alpha=0.1,
+        # alpha * (n_sims + 1) >= 1: a finite threshold exists and is cached (IA-01).
+        alpha=0.2,
         seed=123,
     )
 
     out_a = v.calibrate_llr_threshold(observed=[1, 2, 3, 4], **common)
-    assert out_a == {"tau": 10.0, "mu": 10.0, "sigma": 0.0, "alpha": 0.1, "n_sims": 5}
+    assert out_a == {
+        "tau": 10.0,
+        "mu": 10.0,
+        "sigma": 0.0,
+        "alpha": 0.2,
+        "alpha_attainable": 1 / 6,
+        "n_sims": 5,
+        "clustersize_effective": 3,
+    }
     assert simulated_totals == [10] * 5
 
     out_b = v.calibrate_llr_threshold(observed=[2, 4, 6, 8], **common)
-    assert out_b == {"tau": 20.0, "mu": 20.0, "sigma": 0.0, "alpha": 0.1, "n_sims": 5}
+    assert out_b == {
+        "tau": 20.0,
+        "mu": 20.0,
+        "sigma": 0.0,
+        "alpha": 0.2,
+        "alpha_attainable": 1 / 6,
+        "n_sims": 5,
+        "clustersize_effective": 3,
+    }
     assert simulated_totals == ([10] * 5) + ([20] * 5)
 
     payload = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -165,10 +191,24 @@ def test_cache_load_invalidates_schema_mismatch_and_legacy_payload(tmp_path):
 
 
 def test_cache_entry_validation_rejects_nonfinite_and_boolean_numbers():
-    valid = {"tau": 1.0, "mu": 0.0, "sigma": 1.0, "alpha": 0.05, "n_sims": 99}
+    valid = {
+        "tau": 1.0,
+        "mu": 0.0,
+        "sigma": 1.0,
+        "alpha": 0.05,
+        "alpha_attainable": 0.05,
+        "n_sims": 99,
+    }
     assert _validate_cache_entry(valid)
 
-    for field, invalid in (("tau", np.nan), ("sigma", np.inf), ("n_sims", True)):
+    for field, invalid in (
+        ("tau", np.nan),
+        ("tau", np.inf),
+        ("sigma", np.inf),
+        ("n_sims", True),
+        ("alpha_attainable", 0.0),
+        ("alpha_attainable", 0.06),
+    ):
         candidate = {**valid, field: invalid}
         assert not _validate_cache_entry(candidate), (field, invalid)
 
@@ -176,8 +216,22 @@ def test_cache_entry_validation_rejects_nonfinite_and_boolean_numbers():
 def test_cache_save_merges_stale_writer_snapshot(tmp_path):
     """A delayed writer must not erase entries committed after its load."""
     cache_file = tmp_path / "calibration_cache.json"
-    entry_a = {"tau": 1.0, "mu": 0.0, "sigma": 1.0, "alpha": 0.05, "n_sims": 99}
-    entry_b = {"tau": 2.0, "mu": 1.0, "sigma": 2.0, "alpha": 0.10, "n_sims": 49}
+    entry_a = {
+        "tau": 1.0,
+        "mu": 0.0,
+        "sigma": 1.0,
+        "alpha": 0.05,
+        "alpha_attainable": 0.05,
+        "n_sims": 99,
+    }
+    entry_b = {
+        "tau": 2.0,
+        "mu": 1.0,
+        "sigma": 2.0,
+        "alpha": 0.10,
+        "alpha_attainable": 0.1,
+        "n_sims": 49,
+    }
 
     stale_snapshot = v._cache_load(str(cache_file))
     v._cache_save({"newer": entry_a}, str(cache_file))
@@ -189,7 +243,14 @@ def test_cache_save_merges_stale_writer_snapshot(tmp_path):
 
 def test_cache_save_preserves_all_concurrent_writer_entries(tmp_path):
     cache_file = tmp_path / "calibration_cache.json"
-    entry = {"tau": 1.0, "mu": 0.0, "sigma": 1.0, "alpha": 0.05, "n_sims": 9}
+    entry = {
+        "tau": 1.0,
+        "mu": 0.0,
+        "sigma": 1.0,
+        "alpha": 0.1,
+        "alpha_attainable": 0.1,
+        "n_sims": 9,
+    }
     writer_count = 16
     barrier = Barrier(writer_count)
 
@@ -241,7 +302,8 @@ def test_calibrate_cache_rantype_none_and_multinomial_share_key(monkeypatch, tmp
         K=3,
         clustersize=3,
         n_sims=4,
-        alpha=0.1,
+        # alpha * (n_sims + 1) >= 1: a finite threshold exists and is cached (IA-01).
+        alpha=0.2,
         seed=42,
     )
 

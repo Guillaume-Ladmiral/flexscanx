@@ -14,8 +14,9 @@ PYBIND11_MODULE(_core, m) {
   m.def(
       "source_digest", []() { return std::string(FLEXSCANX_SOURCE_DIGEST); },
       "Return the SHA-256 digest of the native sources this extension was built from "
-      "(sorted '<relative path>\\n<sha256>\\n' records over src/flexscanx_core/*.cpp|hpp|in "
-      "and CMakeLists.txt); a mismatch against the working tree means a stale binary");
+      "(sorted '<relative path>\\n<sha256>\\n' records over every .cpp, .hpp and .in file "
+      "under src/flexscanx_core/, subfolders included, and CMakeLists.txt); a mismatch "
+      "against the working tree means a stale binary");
 
   auto validate_poisson = [](double mean) {
     if (!(mean >= 0.0) || !std::isfinite(mean))

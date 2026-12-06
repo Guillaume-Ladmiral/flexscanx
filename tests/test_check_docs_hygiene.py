@@ -27,21 +27,14 @@ def _init_repo(tmp_path: Path) -> Path:
         repo / "DOCUMENTATION_INDEX.md",
         "# docs\n\n**Last Updated:** 2026-03-23\n\n"
         "- `DOCUMENTATION/README.md`\n"
-        "- `RFLEXSCAN_ORIGINAL/README.md`\n"
-        "- `archive/generated/reference_extracts/README.md`\n"
-        "- `archive/generated/raw_dumps/README.md`\n"
-        "- `archive/internal_notes/README.md`\n",
+        "- `RFLEXSCAN_ORIGINAL/README.md`\n",
     )
     _write(repo / "LICENSE", "MIT License\n")
     _write(
         repo / "docs" / "README.md",
         "# docs readme\n\n**Last Updated:** 2026-03-23\n\n"
         "- [../DOCUMENTATION/README.md](../DOCUMENTATION/README.md)\n"
-        "- [../RFLEXSCAN_ORIGINAL/README.md](../RFLEXSCAN_ORIGINAL/README.md)\n"
-        "- [../archive/generated/reference_extracts/README.md]"
-        "(../archive/generated/reference_extracts/README.md)\n"
-        "- [../archive/generated/raw_dumps/README.md](../archive/generated/raw_dumps/README.md)\n"
-        "- [../archive/internal_notes/README.md](../archive/internal_notes/README.md)\n",
+        "- [../RFLEXSCAN_ORIGINAL/README.md](../RFLEXSCAN_ORIGINAL/README.md)\n",
     )
     _write(
         repo / "DOCUMENTATION" / "README.md",
@@ -65,37 +58,6 @@ def _init_repo(tmp_path: Path) -> Path:
         repo / "RFLEXSCAN_ORIGINAL" / "README.md",
         "# upstream reference\n\nReference materials.\n"
         "Active documentation should link to this `README.md` manifest.\n",
-    )
-    _write(repo / "archive" / "generated" / "README.md", "# generated\n")
-    _write(
-        repo / "archive" / "generated" / "reference_extracts" / "README.md",
-        "# extracts\n\nnot part of the active documentation surface.\n"
-        "If an active document needs to mention this area, it should link to this README.\n",
-    )
-    _write(
-        repo / "archive" / "generated" / "raw_dumps" / "README.md",
-        "# raw dumps\n\nshould not be treated as curated documentation.\n"
-        "If an active document needs to mention this area, it should link to this README.\n",
-    )
-    _write(
-        repo / "archive" / "internal_notes" / "README.md",
-        "# internal\n\nnot part of user-facing docs.\n"
-        "Active documentation should link to this `README.md` manifest.\n",
-    )
-    _write(
-        repo / "archive" / "reports" / "2026" / "README.md",
-        "# reports\n\n## Current High-Signal Report\n\n"
-        "- `20260322T175938+0900/PROJECT_FLEXSCANX_AUDIT_REPORT.md`\n\n"
-        "## Superseded Material\n\n- `superseded/`\n",
-    )
-    _write(
-        repo
-        / "archive"
-        / "reports"
-        / "2026"
-        / "20260322T175938+0900"
-        / "PROJECT_FLEXSCANX_AUDIT_REPORT.md",
-        "# audit\n",
     )
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
@@ -209,72 +171,9 @@ def test_check_docs_hygiene_fails_when_vignette_index_loses_split_headings(tmp_p
     assert "missing vignette-index heading" in proc.stdout
 
 
-def test_check_docs_hygiene_fails_when_latest_audit_is_missing_from_manifest(tmp_path):
-    repo = _init_repo(tmp_path)
-    _write(
-        repo
-        / "archive"
-        / "reports"
-        / "2026"
-        / "20260323T010203+0900"
-        / "PROJECT_FLEXSCANX_AUDIT_REPORT.md",
-        "# newer audit\n",
-    )
-    proc = _run([sys.executable, str(SCRIPT), "--repo-root", str(repo)], cwd=ROOT)
-    assert proc.returncode == 1
-    assert "latest timestamped audit" in proc.stdout
-    assert "20260323T010203+0900/PROJECT_FLEXSCANX_AUDIT_REPORT.md" in proc.stdout
-
-
-def test_check_docs_hygiene_ignores_superseded_timestamped_audits_for_latest_manifest(tmp_path):
-    repo = _init_repo(tmp_path)
-    _write(
-        repo
-        / "archive"
-        / "reports"
-        / "2026"
-        / "superseded"
-        / "20260324T010203+0900"
-        / "PROJECT_FLEXSCANX_AUDIT_REPORT.md",
-        "# superseded newer audit\n",
-    )
-    proc = _run([sys.executable, str(SCRIPT), "--repo-root", str(repo)], cwd=ROOT)
-    assert proc.returncode == 0, proc.stderr or proc.stdout
-
-
-def test_check_docs_hygiene_fails_for_loose_year_report_file(tmp_path):
-    repo = _init_repo(tmp_path)
-    _write(repo / "archive" / "reports" / "2026" / "AUDIT_REPORT_20260209_040645.md", "# audit\n")
-    proc = _run([sys.executable, str(SCRIPT), "--repo-root", str(repo)], cwd=ROOT)
-    assert proc.returncode == 1
-    assert (
-        "move loose historical report files under archive/reports/2026/superseded/" in proc.stdout
-    )
-
-
-def test_check_docs_hygiene_fails_when_year_report_manifest_loses_status_labels(tmp_path):
-    repo = _init_repo(tmp_path)
-    _write(
-        repo / "archive" / "reports" / "2026" / "README.md",
-        "# reports\n- `20260322T175938+0900/PROJECT_FLEXSCANX_AUDIT_REPORT.md`\n",
-    )
-    proc = _run([sys.executable, str(SCRIPT), "--repo-root", str(repo)], cwd=ROOT)
-    assert proc.returncode == 1
-    assert "missing status heading" in proc.stdout
-
-
-def test_check_docs_hygiene_fails_for_loose_development_audit_file(tmp_path):
-    repo = _init_repo(tmp_path)
-    _write(repo / "archive" / "development_audits" / "README.md", "# audits\n")
-    _write(repo / "archive" / "development_audits" / "COMPREHENSIVE_AUDIT_REPORT.md", "# audit\n")
-    proc = _run([sys.executable, str(SCRIPT), "--repo-root", str(repo)], cwd=ROOT)
-    assert proc.returncode == 1
-    assert "move historical audit files into a category folder" in proc.stdout
-
-
 def test_check_docs_hygiene_fails_when_reference_manifest_lacks_boundary_text(tmp_path):
     repo = _init_repo(tmp_path)
-    _write(repo / "archive" / "generated" / "raw_dumps" / "README.md", "# raw dumps\n")
+    _write(repo / "RFLEXSCAN_ORIGINAL" / "README.md", "# upstream reference\n")
     proc = _run([sys.executable, str(SCRIPT), "--repo-root", str(repo)], cwd=ROOT)
     assert proc.returncode == 1
     assert "missing required manifest guidance text" in proc.stdout
@@ -286,3 +185,17 @@ def test_check_docs_hygiene_fails_for_legacy_markdown_vignette(tmp_path):
     proc = _run([sys.executable, str(SCRIPT), "--repo-root", str(repo)], cwd=ROOT)
     assert proc.returncode == 1
     assert "move legacy markdown reference files out of vignettes/" in proc.stdout
+
+
+def test_check_docs_hygiene_checks_a_checkout_below_a_folder_named_archive(tmp_path):
+    """Local audit records under archive/ are skipped by their path inside the
+    repository, so a checkout that itself lives below a folder named ``archive``
+    is still checked."""
+    parent = tmp_path / "archive"
+    parent.mkdir()
+    repo = _init_repo(parent)
+    readme = repo / "README.md"
+    readme.write_text("# repo\n\nSee github.com/your-org/flexscanx\n", encoding="utf-8")
+    proc = _run([sys.executable, str(SCRIPT), "--repo-root", str(repo)], cwd=ROOT)
+    assert proc.returncode == 1, proc.stdout
+    assert "README.md: contains banned phrase" in proc.stdout

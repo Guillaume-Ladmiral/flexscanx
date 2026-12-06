@@ -23,8 +23,12 @@ jobs:
         env:
           CIBW_BUILD: cp310-* cp311-* cp312-*
           CIBW_SKIP: pp* *_i686 *-musllinux_*  # skip PyPy, 32-bit, musl for now
-          CIBW_TEST_REQUIRES: pytest
-          CIBW_TEST_COMMAND: "pytest -q {project}/tests"
+          CIBW_TEST_REQUIRES: pytest mypy
+          CIBW_TEST_COMMAND: >-
+            python -c "from pathlib import Path; import sys, flexscanx as f;
+            print(sys.executable, f.__file__, f._core.__file__, f._core.source_digest());
+            assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+            for m in (f, f._core))" && pytest -q {project}/tests
         run: |
           python -m cibuildwheel --output-dir wheelhouse
       - name: Upload wheels

@@ -92,8 +92,9 @@ def test_extract_sequences_neutral_conflicts_are_permutation_invariant() -> None
         ]
     }
 
-    first, first_ids = extract_sequences(hot_cold_hot)
-    second, second_ids = extract_sequences(cold_hot_cold)
+    # Untested hand-made clusters: encode all detected ones (IA-07 default filters).
+    first, first_ids = extract_sequences(hot_cold_hot, alpha=None)
+    second, second_ids = extract_sequences(cold_hot_cold, alpha=None)
 
     assert first_ids == second_ids == [2]
     assert first.tolist() == second.tolist() == [[0]]

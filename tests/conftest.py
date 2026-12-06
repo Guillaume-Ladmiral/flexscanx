@@ -34,6 +34,7 @@ if not (_repo_root / "scripts").is_dir():
             # Reads scripts/check_docs_signatures.py, scripts/sync_docs_metadata.py and
             # scripts/render_all.ps1 (2026-09-07 run: FXA-193, FXA-174, U-1).
             "test_fix20260907_scripts.py",
+            "test_fix20261123_scripts.py",
         ]
     )
 if not (_repo_root / "vignettes").is_dir():

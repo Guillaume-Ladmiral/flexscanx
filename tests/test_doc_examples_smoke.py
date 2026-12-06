@@ -53,9 +53,13 @@ def test_doc_example_geodataframe_contiguity_scan_smoke():
         simcount=0,
     )
 
-    assert isinstance(result, dict)
-    assert "area" in result
-    assert len(result["area"]) >= 1
+    # The planted area is the cluster (IA-35, tests A F10: "len(area) >= 1"
+    # accepted any cluster).  Null mean 5*55/45; LLR = 15 ln(15/m) + 40 ln(40/(55-m)).
+    m = 5.0 * 55.0 / 45.0
+    assert result["area"] == [1]
+    assert result["stats"] == pytest.approx(
+        15 * np.log(15 / m) + 40 * np.log(40 / (55 - m)), rel=1e-12
+    )
 
 
 def test_doc_example_timeseries_workflow_smoke():
@@ -82,10 +86,13 @@ def test_doc_example_timeseries_workflow_smoke():
         seed=42,
     )
 
-    sequences, area_ids = extract_sequences(result_series, include_type="both")
+    # simcount=0 leaves the clusters untested; encode the detected ones (IA-07).
+    sequences, area_ids = extract_sequences(result_series, include_type="both", alpha=None)
     assert result_series["per_time"]
-    assert sequences.shape[1] == observed_tn.shape[0]
-    assert sequences.shape[0] == len(area_ids)
+    # Each slice's planted HOT area is encoded at its own time (IA-35, tests A F10:
+    # only the shapes were checked).
+    assert list(area_ids) == [1, 9]
+    assert sequences.tolist() == [[1, 0], [0, 1]]
 
 
 def test_doc_example_flatten_and_radius_filter_smoke():

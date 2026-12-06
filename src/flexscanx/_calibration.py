@@ -23,9 +23,11 @@ from ._scan_internal import (
     _normalize_clustertype,
     _normalize_model_and_rantype,
     _normalize_scanmethod_and_stattype,
+    _resolve_clustersize,
     _validate_denominator,
     _validate_scan_common,
     _validate_seed,
+    warn_circular_prefix_ties,
     warn_exact_flexible_large_k,
 )
 from ._utils import (
@@ -65,16 +67,25 @@ _CACHE_FILE: str = str(_CACHE_DIR / "calibration_cache.json")
 #   v2 — added knn_mode / knn_refill_force to cache key
 #   v3 — added expected_fingerprint (content hash) so same-total, different-distribution
 #         arrays produce distinct keys instead of sharing a cached result
-#   v4 — added seed to the key (audit AUD-6: different seeds previously shared
-#         one cached estimate); cache writes made atomic (temp + os.replace)
+#   v4 — added seed to the key (otherwise different seeds share one cached
+#         estimate); cache writes made atomic (temp + os.replace)
 #   v5 — added a spatial-input fingerprint; opaque reused handles bypass the
 #         persistent cache because their topology cannot be reconstructed here
 #   v6 — integrity-protected entries with a per-cache secret; invalidates
 #         unauthenticated legacy entries rather than trusting user-writable JSON
 #   (2026-09-07, no schema change) — the cache directory is created 0o700, a
 #         group- or world-writable directory is tightened and its key rotated,
-#         and a directory owned by another user disables the cache (FXA-182)
-_CACHE_SCHEMA_VERSION: int = 6
+#         and a directory owned by another user disables the cache
+#   v7 — tau is the tie-aware Monte Carlo threshold (the k-th largest null
+#         maximum, decided by ``stats > tau``) instead of an interpolated
+#         quantile, and entries carry ``alpha_attainable``
+#   v8 — the RESTRICTED Poisson gate uses the area's mean under the selected null
+#         (relative to the total under MULTINOMIAL), which changes tau
+#   v9 — the alias-sampler switch (FLEXSCANX_MC_ALIAS) is part of the key, since
+#         it changes the draws; entries carry ``clustersize_effective``
+#   v10 — complementary Poisson exposures and sparse Binomial gate precision
+#   v11 — retain small Poisson exposure contrasts across multi-area groups
+_CACHE_SCHEMA_VERSION: int = 11
 _CACHE_FORMAT: str = "flexscanx.calibration_cache"
 
 # ---------------------------------------------------------------------------
@@ -135,10 +146,10 @@ def _spatial_fingerprint(
 def _validate_cache_entry(entry: object) -> TypeGuard[dict[str, Any]]:
     if not isinstance(entry, dict):
         return False
-    required = {"tau", "mu", "sigma", "alpha", "n_sims"}
+    required = {"tau", "mu", "sigma", "alpha", "alpha_attainable", "n_sims"}
     if not required.issubset(entry.keys()):
         return False
-    numeric_fields = ("tau", "mu", "sigma", "alpha")
+    numeric_fields = ("tau", "mu", "sigma", "alpha", "alpha_attainable")
     if any(
         isinstance(entry[key], (bool, np.bool_))
         or not isinstance(entry[key], (int, float))
@@ -149,7 +160,42 @@ def _validate_cache_entry(entry: object) -> TypeGuard[dict[str, Any]]:
     n_sims = entry["n_sims"]
     if isinstance(n_sims, (bool, np.bool_)) or not isinstance(n_sims, int) or n_sims < 1:
         return False
-    return float(entry["sigma"]) >= 0.0 and 0.0 < float(entry["alpha"]) < 1.0
+    return (
+        float(entry["sigma"]) >= 0.0
+        and 0.0 < float(entry["alpha"]) < 1.0
+        and 0.0 < float(entry["alpha_attainable"]) <= float(entry["alpha"])
+    )
+
+
+def _monte_carlo_threshold(null_maxima: np.ndarray, alpha: float) -> tuple[float, float]:
+    """Return ``(tau, alpha_attainable)`` for the decision ``stats > tau``.
+
+    With ``B`` simulated null maxima the package's Monte Carlo test declares a
+    statistic significant when ``rank / (B + 1) <= alpha``, where
+    ``rank = 1 + #{null >= stat}``.  Let ``k`` be the largest integer with
+    ``k / (B + 1) <= alpha``.  The rule then admits a statistic exactly when
+    fewer than ``k`` null maxima reach it, that is when the statistic exceeds
+    the ``k``-th largest null maximum.  That order statistic is ``tau``, and the
+    strict ``stats > tau`` reproduces the rank rule on the same sample,
+    including ties. For a fixed B and exchangeable observed and simulated
+    statistics, the rejection probability is at most
+    ``alpha_attainable = k / (B + 1) <= alpha`` (equality for a continuous
+    statistic).  When ``k == 0`` no statistic can be significant, and ``tau``
+    is ``+inf`` with ``alpha_attainable == 0``.
+    """
+    values = np.sort(np.asarray(null_maxima, dtype=float))[::-1]
+    n_rep = int(values.size)
+    denominator = n_rep + 1
+    k = int(math.floor(alpha * denominator))
+    # Agree with the floating-point comparison ``rank / (B + 1) <= alpha`` used
+    # for every reported p-value, including at exact boundaries such as 50/1000.
+    while k + 1 <= n_rep and (k + 1) / denominator <= alpha:
+        k += 1
+    while k > 0 and k / denominator > alpha:
+        k -= 1
+    if k == 0:
+        return float("inf"), 0.0
+    return float(values[k - 1]), k / denominator
 
 
 def _cache_secret_path(target: pathlib.Path) -> pathlib.Path:
@@ -178,9 +224,9 @@ def _prepare_cache_dir(target: pathlib.Path, *, create: bool) -> str:
     (owned by another user, or its permissions cannot be fixed).
 
     The HMAC key lives beside the cache it authenticates, so the integrity scheme
-    only holds while nobody else can write the directory (FXA-182).  The files
-    were always created ``0o600``; the directory used to inherit the process
-    umask, which on the development platform gives ``0o775``.  On non-POSIX
+    only holds while nobody else can write the directory.  The files are
+    created ``0o600``, and so is the directory (``0o700``); left to the process
+    umask it would be ``0o775`` on the development platform.  On non-POSIX
     systems the mode bits are not meaningful and the directory is trusted as is.
     """
     directory = target.parent
@@ -197,6 +243,13 @@ def _prepare_cache_dir(target: pathlib.Path, *, create: bool) -> str:
                 directory, f"calibration cache disabled: cannot create {directory}: {exc}"
             )
             return "untrusted"
+    except OSError as exc:
+        # An inaccessible directory (for example a parent without search
+        # permission) disables the cache; calibration itself goes on.
+        _warn_cache_dir_once(
+            directory, f"calibration cache disabled: cannot access {directory}: {exc}"
+        )
+        return "untrusted"
     if not stat.S_ISDIR(info.st_mode):
         _warn_cache_dir_once(
             directory, f"calibration cache disabled: {directory} is not a directory"
@@ -254,8 +307,14 @@ def _read_cache_secret(secret_path: pathlib.Path) -> bytes | None:
         fd = os.open(secret_path, flags)
     except OSError:
         return None
-    with os.fdopen(fd, "rb") as stream:
-        secret = stream.read(33)
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            secret = stream.read(33)
+    except OSError:
+        # For example a directory at the key path: opening succeeds, reading
+        # fails.  Treat it like a missing key, so calibration goes on without
+        # the cache instead of aborting.
+        return None
     return secret if len(secret) == 32 else None
 
 
@@ -317,8 +376,8 @@ def _cache_load_impl(
         return {}  # a cold cache is the normal first-run state
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
         # An existing file that cannot be read is not a cold cache: say so once,
-        # so a corrupt or tampered file is distinguishable from first use
-        # (FXA-191).  The file is rebuilt from the next computed result.
+        # so a corrupt or tampered file is distinguishable from first use.
+        # The file is rebuilt from the next computed result.
         _warn_cache_dir_once(
             target,
             f"calibration cache {target} could not be read ({type(exc).__name__}); "
@@ -337,7 +396,7 @@ def _cache_load_impl(
         return {}
     try:
         schema_ok = int(meta.get("schema_version", -1)) == int(cache_schema_version)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # e.g. an infinite version
         schema_ok = False
     format_ok = str(meta.get("format", "")) == str(cache_format)
     if not (schema_ok and format_ok):
@@ -354,7 +413,17 @@ def _cache_load_impl(
         digest = envelope.get("hmac")
         if not _validate_cache_entry(value) or not isinstance(digest, str):
             continue
-        expected_digest = _cache_entry_digest(cache_key, value, secret)
+        try:
+            expected_digest = _cache_entry_digest(cache_key, value, secret)
+        except (TypeError, ValueError):
+            # An entry that cannot be serialised canonically (for example an
+            # extra NaN field) is skipped, not allowed to abort calibration.
+            _warn_cache_dir_once(
+                target,
+                f"calibration cache {target} holds an entry that could not be verified; "
+                "it is ignored",
+            )
+            continue
         if hmac.compare_digest(digest, expected_digest):
             verified[cache_key] = value
     return verified
@@ -405,14 +474,15 @@ def _cache_save_impl(
         if isinstance(data, dict):
             merged.update(data)
 
-        stored_entries = {
-            cache_key: {
-                "value": entry,
-                "hmac": _cache_entry_digest(cache_key, entry, secret),
-            }
-            for cache_key, entry in merged.items()
-            if isinstance(cache_key, str) and _validate_cache_entry(entry)
-        }
+        stored_entries = {}
+        for cache_key, entry in merged.items():
+            if not isinstance(cache_key, str) or not _validate_cache_entry(entry):
+                continue
+            try:
+                digest = _cache_entry_digest(cache_key, entry, secret)
+            except (TypeError, ValueError):
+                continue  # not canonically serialisable; never stored
+            stored_entries[cache_key] = {"value": entry, "hmac": digest}
         payload = {
             "__meta__": {
                 "format": str(cache_format),
@@ -492,7 +562,12 @@ def _calib_key_impl(**kw: Any) -> str:
         ("rantype", str(kw.get("rantype", "")).upper()),
         ("knn_mode", str(kw.get("knn_mode", "K_REFILL")).upper()),
         ("knn_refill_force", bool(kw.get("knn_refill_force", False))),
+        # v9: the alias sampler draws a different null sample for the same seed.
+        ("mc_alias", bool(kw.get("mc_alias", False))),
         ("observed_total", int(kw.get("observed_total", 0))),
+        # These two fields hold the model's denominator: the expected counts for
+        # POISSON and the population for BINOMIAL.  The names are kept so existing
+        # caches stay valid; "model" is part of the key, so the two never collide.
         ("expected_total", float(kw.get("expected_total", 0.0))),
         ("expected_fingerprint", str(kw.get("expected_fingerprint", ""))),
         ("spatial_fingerprint", str(kw.get("spatial_fingerprint", ""))),
@@ -687,9 +762,9 @@ def calibrate_llr_threshold_impl(
     cacheable = handle is None and seed_i is not None
     # ``None`` means "not requested".  Passing a concrete bool here made every
     # handle= call fail, because the reuse path treats any explicit value as a
-    # build-time request it cannot honour (FXA-165).
+    # build-time request it cannot honour.
     knn_refill_force_eff = False if knn_refill_force is None else bool(knn_refill_force)
-    static_handle, _, effective_K, _ = ensure_static_handle(
+    static_handle, _, effective_K, description = ensure_static_handle(
         handle=handle,
         coords=coords,
         adjacency=adjacency,
@@ -700,19 +775,31 @@ def calibrate_llr_threshold_impl(
         knn_mode=str(knn_mode),
         knn_refill_force=knn_refill_force,
     )
+    # The engine never exceeds K; resolve and warn exactly as scan() does.
+    clustersize_eff = _resolve_clustersize(
+        int(clustersize), effective_K if effective_K is not None else int(K)
+    )
+    warn_circular_prefix_ties(scanmethod_u, description, clustersize_eff)
     settings: dict[str, Any] = {
         "ralpha": float(ralpha),
-        "clustersize": int(clustersize),
+        "clustersize": clustersize_eff,
         "scanmethod": scanmethod_u,
         "stattype": stattype_u,
         "model": model_u,
         "simcount": 0,
         "clustertype": clustertype_u,
+        # The RESTRICTED Poisson gate uses the area's mean under this null.
+        "rantype": rantype_eff,
     }
 
-    expected_arr = denominator
+    expected_arr = denominator  # expected (POISSON) or population (BINOMIAL)
     expected_total = float(expected_arr.sum())
     observed_total = int(observed_arr.sum(dtype=np.int64))
+    fitted = (
+        {"fitted_common_probability": observed_total / expected_total}
+        if rantype_eff == "BINOMIAL"
+        else {}
+    )
     expected_fp = _expected_fingerprint(expected_arr)
     spatial_fp = ""
     if handle is None:
@@ -722,6 +809,7 @@ def calibrate_llr_threshold_impl(
         spatial_fp = _spatial_fingerprint(coords, adjacency)
     pkg_version = _safe_package_version()
     core_version = _safe_core_version(core_module)
+    use_alias = mc_alias_env_enabled()
 
     key = _calib_key_impl(
         cache_schema_version=cache_schema_version,
@@ -742,6 +830,7 @@ def calibrate_llr_threshold_impl(
         rantype=rantype_eff,
         knn_mode=knn_mode,
         knn_refill_force=knn_refill_force_eff,
+        mc_alias=use_alias,
         observed_total=observed_total,
         expected_total=expected_total,
         expected_fingerprint=expected_fp,
@@ -757,7 +846,7 @@ def calibrate_llr_threshold_impl(
     warn_exact_flexible_large_k(
         scanmethod_u,
         effective_K if effective_K is not None else int(K),
-        int(clustersize),
+        clustersize_eff,
         None,
         None,
         stattype=stattype_u,
@@ -766,7 +855,6 @@ def calibrate_llr_threshold_impl(
 
     rng = np.random.default_rng(seed_i)
     total = observed_total
-    use_alias = mc_alias_env_enabled()
     alias_prob: np.ndarray | None = None
     alias_idx: np.ndarray | None = None
     if use_alias and rantype_eff not in ("POISSON", "BINOMIAL"):
@@ -780,7 +868,7 @@ def calibrate_llr_threshold_impl(
             sim_obs = rng.poisson(lam=expected_arr).astype(int).tolist()
         elif rantype_eff == "BINOMIAL":
             pop_arr = expected_arr
-            pooled = float(observed_total) / float(np.sum(pop_arr))
+            pooled = fitted["fitted_common_probability"]
             sim_obs = rng.binomial(pop_arr.astype(int), pooled).astype(int).tolist()
         elif use_alias and alias_prob is not None and alias_idx is not None:
             sim_obs = _alias_multinomial_counts(alias_prob, alias_idx, total, rng)
@@ -799,18 +887,38 @@ def calibrate_llr_threshold_impl(
     ]
     if not stats:
         return {
+            **fitted,
             "tau": float("nan"),
             "mu": float("nan"),
             "sigma": float("nan"),
             "alpha": alpha_f,
+            "alpha_attainable": float("nan"),
             "n_sims": n_sims_i,
+            "clustersize_effective": clustersize_eff,
         }
 
     mu = float(np.mean(stats))
     sigma = float(np.std(stats, ddof=1)) if len(stats) >= 2 else 0.0
-    tau = float(np.quantile(np.asarray(stats, dtype=float), 1.0 - alpha_f))
+    tau, alpha_attainable = _monte_carlo_threshold(np.asarray(stats, dtype=float), alpha_f)
 
-    out = {"tau": tau, "mu": mu, "sigma": sigma, "alpha": alpha_f, "n_sims": n_sims_i}
+    out = {
+        **fitted,
+        "tau": tau,
+        "mu": mu,
+        "sigma": sigma,
+        "alpha": alpha_f,
+        "alpha_attainable": alpha_attainable,
+        "n_sims": n_sims_i,
+        "clustersize_effective": clustersize_eff,
+    }
+    if not math.isfinite(tau):
+        minimum = math.ceil(1.0 / alpha_f) - 1
+        warn_at_caller(
+            f"no statistic can be significant at alpha={alpha_f:g} with {len(stats)} "
+            f"null replicates; tau is +inf. Use n_sims >= {minimum} for a level-alpha "
+            "threshold."
+        )
+        return out
     if cacheable:
         cache[key] = out
         cache_save(cache)

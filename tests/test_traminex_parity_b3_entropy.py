@@ -77,6 +77,23 @@ class TestB3Entropy:
             assert fx.shape == (seqs.shape[1],), name
             np.testing.assert_allclose(fx, tx, atol=1e-9, err_msg=name)
 
+    def test_complete_alphabet_excludes_unused_missing_category(self, traminex_mod):
+        seqs = np.array([[0, 1], [1, 0]])
+        sts = to_traminex_sts(traminex_mod, seqs)
+        fx = seq_entropy(seqs, by_time=True)
+        np.testing.assert_allclose(fx, 1.0)
+        np.testing.assert_allclose(traminex_mod.seqstatd(sts, include_missing=False)["Entropy"], fx)
+        np.testing.assert_allclose(
+            traminex_mod.seqstatd(sts, include_missing=True)["Entropy"], np.log(2) / np.log(3)
+        )
+
+    def test_single_state_has_zero_cross_sectional_entropy(self, traminex_mod):
+        for seqs, include_missing in [(np.ones((3, 2)), False), (np.full((3, 2), np.nan), True)]:
+            sts = to_traminex_sts(traminex_mod, seqs)
+            np.testing.assert_array_equal(seq_entropy(seqs, by_time=True), [0.0, 0.0])
+            oracle = traminex_mod.seqstatd(sts, include_missing=include_missing)["Entropy"]
+            assert np.isnan(oracle).all()  # The pin divides by log(1).
+
     def test_missing_values_match_include_missing_true_only(self, traminex_mod):
         """NOTICE.txt: the oracle is seqstatd(include_missing=True), not the default."""
         sts = to_traminex_sts(traminex_mod, WITH_MISSING)

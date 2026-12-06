@@ -8,7 +8,9 @@ def test_stats_monotone_wrt_clustersize_cold():
     coords = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]])
     row_ptr = [0, 1, 3, 4]
     col_idx = [1, 0, 2, 1]
-    observed = [5, 1, 5]
+    # A cold pair {1, 2}: clustersize 2 must strictly beat 1 (IA-35, tests A F3:
+    # on [5, 1, 5] both sizes returned {2}, so growth was never seen).
+    observed = [1, 1, 9]
     expected = [5.0, 5.0, 5.0]
     res1 = scan(
         coords=coords,
@@ -38,9 +40,8 @@ def test_stats_monotone_wrt_clustersize_cold():
         simcount=0,
         knn_method="graph",
     )
-    s1 = float(res1.get("stats", 0.0))
-    s2 = float(res2.get("stats", 0.0))
-    assert s2 >= s1 - 1e-12
+    assert res1["area"] == [1] and res2["area"] == [1, 2]
+    assert 0.0 < res1["stats"] < res2["stats"]
 
 
 def _is_knn_prefix(area_1based, centre_1based, coords):

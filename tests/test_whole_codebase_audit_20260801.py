@@ -44,20 +44,27 @@ def test_series_tuning_aggregate_respects_explicit_minimum_bounds() -> None:
     observed[0, 0] = 20
     expected = np.full((1, 20), 10.0)
 
-    result = flx.find_stable_params_all_series(
-        observed=observed,
-        expected=expected,
-        coords=coords,
-        adjacency=adjacency,
-        K_start=2,
-        S_start=1,
-        K_min=2,
-        S_min=1,
-        model="POISSON",
-        clustertype="HOT",
-    )
+    def tune(K_min: int, S_min: int) -> dict:
+        return flx.find_stable_params_all_series(
+            observed=observed,
+            expected=expected,
+            coords=coords,
+            adjacency=adjacency,
+            K_start=8,
+            S_start=4,
+            K_min=K_min,
+            S_min=S_min,
+            model="POISSON",
+            clustertype="HOT",
+        )
 
-    assert result["best"] == {"K": 2, "S": 1}
+    # Starting above the bounds, the descent goes below (6, 3) when the bounds
+    # are loose, and stops exactly at them when they are tight.  (IA-35, tests B
+    # F7: the test started at the minimum, so a tuner ignoring the bounds passed.)
+    loose = tune(2, 1)
+    assert loose["best"]["K"] < 6 and loose["best"]["S"] < 3
+    result = tune(6, 3)
+    assert result["best"] == {"K": 6, "S": 3}
     assert result["best"] == {
         "K": result["per_time"][0]["K"],
         "S": result["per_time"][0]["S"],
@@ -179,18 +186,20 @@ def test_seq_entropy_rejects_nonfinite_base(base) -> None:
 
 
 @pytest.mark.parametrize(
-    "matrix",
+    ("matrix", "reason"),
     [
-        [[0.0, np.nan], [np.nan, 0.0]],
-        [[0.0, -1.0], [-1.0, 0.0]],
-        [[0.0, 1.0], [2.0, 0.0]],
-        [[1.0, 0.0], [0.0, 0.0]],
+        ([[0.0, np.nan], [np.nan, 0.0]], "only finite distances"),
+        ([[0.0, -1.0], [-1.0, 0.0]], "only non-negative distances"),
+        ([[0.0, 1.0], [2.0, 0.0]], "must be symmetric"),
+        ([[1.0, 0.0], [0.0, 0.0]], "zero diagonal"),
     ],
 )
-def test_seq_dist_matrix_info_rejects_invalid_distance_matrices(matrix) -> None:
+def test_seq_dist_matrix_info_rejects_invalid_distance_matrices(matrix, reason) -> None:
     from flexscanx.sequence import seq_dist_matrix_info
 
-    with pytest.raises(ValueError):
+    # Each matrix is rejected for its own reason (IA-35, tests B F12: any
+    # ValueError was accepted).
+    with pytest.raises(ValueError, match=reason):
         seq_dist_matrix_info(np.asarray(matrix))
 
 
@@ -207,6 +216,11 @@ def test_seq_freq_rejects_noninteger_top_n(top_n) -> None:
     [
         (np.array([["B"], ["A"]], dtype=object), ("A",)),
         (np.array([[2], [10]]), (10,)),
+        # Multi-position: label by label, a shorter label first (IA-40).
+        (np.array([[1, 2], [10, 1], [2, 0]]), (1, 2)),
+        (np.array([[10, -1], [-10, 1], [-1, 2]]), (-1, 2)),
+        # traminex labels a missing cell "*": after "-..." labels, before the rest.
+        (np.array([[0.0, 0.0], [np.nan, 0.0]]), (np.nan, 0.0)),
     ],
 )
 def test_seq_freq_uses_traminex_lexical_order_at_tied_cutoff(sequences, expected) -> None:
@@ -214,7 +228,8 @@ def test_seq_freq_uses_traminex_lexical_order_at_tied_cutoff(sequences, expected
 
     result = seq_freq(sequences, top_n=1)
 
-    assert result.loc[0, "sequence"] == expected
+    # repr: a NaN state never compares equal to another NaN object.
+    assert repr(result.loc[0, "sequence"]) == repr(expected)
 
 
 def test_sequence_plots_support_mixed_and_missing_categorical_states() -> None:
@@ -262,7 +277,9 @@ def test_sequence_plots_support_mixed_and_missing_categorical_states() -> None:
 def test_stability_thresholds_reject_invalid_values(kwargs) -> None:
     from flexscanx.tuning import StabilityThresholds
 
-    with pytest.raises(ValueError):
+    (name,) = kwargs
+    # The error names the offending field (IA-35, tests B F12).
+    with pytest.raises(ValueError, match=rf"^{name} must be"):
         StabilityThresholds(**kwargs)
 
 
@@ -328,13 +345,15 @@ def test_ci_installs_plot_dependencies_for_geo_and_vignette_jobs() -> None:
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
     assert "python -m pip install -e .[geo,plot]" in workflow
-    assert "python -m pip install -e .[geo,plot] pyogrio" in workflow
+    assert 'python -m pip install -e ".[geo,plot,knn]" pyogrio' in workflow
 
 
 def test_cibuildwheel_runs_repository_tests_from_isolated_directory() -> None:
     workflow = (ROOT / ".github/workflows/wheels.yml").read_text(encoding="utf-8")
 
-    assert 'CIBW_TEST_COMMAND: "pytest -q {project}/tests"' in workflow
+    command = workflow.split("CIBW_TEST_COMMAND:", 1)[1].split("\n        run:", 1)[0]
+    assert "pytest -q {project}/tests" in command
+    assert "sys.prefix" in command and "f._core.__file__" in command
 
 
 def test_bench_reports_primary_cluster_for_both_results(tmp_path) -> None:

@@ -12,9 +12,31 @@ def _line_graph_coords():
     return coords, (row_ptr, col_idx)
 
 
+def _kwargs(res: dict) -> dict:
+    """Rebuild the scan call from the recorded settings of *res*."""
+    coords, adjacency = _line_graph_coords()
+    s = res["scan_settings"]
+    return dict(
+        coords=coords,
+        adjacency=adjacency,
+        observed=[2, 8, 7],
+        population=[10.0, 10.0, 10.0],
+        model="BINOMIAL",
+        rantype="BINOMIAL",
+        scanmethod="FLEXIBLE",
+        stattype=s["stattype"],
+        clustertype="HOT",
+        K=3,
+        clustersize=3,
+        ralpha=s["ralpha"],
+        simcount=0,
+        knn_method="graph",
+    )
+
+
 def test_binomial_flexible_original_respects_radius():
     coords, adjacency = _line_graph_coords()
-    observed = [2, 6, 2]
+    observed = [2, 8, 7]  # without a radius the best cluster is {2, 3}
     population = [10.0, 10.0, 10.0]
 
     res = p.scan(
@@ -33,17 +55,17 @@ def test_binomial_flexible_original_respects_radius():
         simcount=0,
         knn_method="graph",
     )
-    assert isinstance(res, dict)
-    area = set(res.get("area", []))
-    # Must not include the far node (3); cluster may be {2} or {1,2} depending on objective
-    assert 3 not in area
-    assert area.issubset({1, 2})
-    assert len(area) >= 1
+    # The radius is what keeps area 3 out: without it the optimum is {2, 3}
+    # (IA-35, tests A F2: on the old data area 3 never won, radius or not).
+    assert res["area"] == [2]
+    unlimited = p.scan(**{**_kwargs(res), "clusterradius": float("inf")})
+    assert unlimited["area"] == [2, 3]
+    assert unlimited["stats"] > res["stats"]
 
 
 def test_binomial_flexible_restricted_respects_radius():
     coords, adjacency = _line_graph_coords()
-    observed = [2, 6, 2]
+    observed = [2, 8, 7]  # without a radius the best cluster is {2, 3}
     population = [10.0, 10.0, 10.0]
 
     res = p.scan(
@@ -63,8 +85,9 @@ def test_binomial_flexible_restricted_respects_radius():
         simcount=0,
         knn_method="graph",
     )
-    assert isinstance(res, dict)
-    area = set(res.get("area", []))
-    assert 3 not in area
-    assert area.issubset({1, 2})
-    assert len(area) >= 1
+    # The radius is what keeps area 3 out: without it the optimum is {2, 3}
+    # (IA-35, tests A F2: on the old data area 3 never won, radius or not).
+    assert res["area"] == [2]
+    unlimited = p.scan(**{**_kwargs(res), "clusterradius": float("inf")})
+    assert unlimited["area"] == [2, 3]
+    assert unlimited["stats"] > res["stats"]

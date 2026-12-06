@@ -87,9 +87,14 @@ class TestWarmStartCorrectness:
         result_cold = scan_series(**common, warm_start=False)
         result_warm = scan_series(**common, warm_start=True)
 
+        # The flag must reach the series and be recorded; the result keys are read
+        # without `.get` defaults that a missing key would satisfy (IA-35, tests A F11).
+        assert result_warm["scan_settings"]["warm_start"] is True
+        assert result_cold["scan_settings"]["warm_start"] is False
         for t in range(obs.shape[0]):
-            cold_areas = sorted(result_cold["per_time"][t].get("area", []))
-            warm_areas = sorted(result_warm["per_time"][t].get("area", []))
+            cold_areas = sorted(result_cold["per_time"][t]["area"])
+            warm_areas = sorted(result_warm["per_time"][t]["area"])
+            assert cold_areas, f"Time {t}: no cluster, so the comparison would be empty"
             assert cold_areas == warm_areas, (
                 f"Time {t}: warm_start=True gave different areas "
                 f"({warm_areas}) than warm_start=False ({cold_areas})"
@@ -114,8 +119,9 @@ class TestWarmStartCorrectness:
         result_warm = scan_series(**common, warm_start=True)
 
         for t in range(obs.shape[0]):
-            s_cold = float(result_cold["per_time"][t].get("stats", 0.0))
-            s_warm = float(result_warm["per_time"][t].get("stats", 0.0))
+            s_cold = float(result_cold["per_time"][t]["stats"])
+            s_warm = float(result_warm["per_time"][t]["stats"])
+            assert s_cold > 0.0
             assert (
                 abs(s_cold - s_warm) < 1e-10
             ), f"Time {t}: LLR mismatch — cold={s_cold}, warm={s_warm}"
@@ -238,21 +244,29 @@ class TestCalibrateLLRThresholdValidation:
 
 
 class TestSeqDistHammingOOMWarning:
-    def test_large_n_emits_warning(self):
-        # 300 × 4 → 300² × 8 = 720 KB, below 500 MB threshold; use 9000 areas conceptually
-        # We cannot actually allocate N=9000 in a test; instead patch the threshold
-        # by making N large enough to trigger the warning (> 500 MB = N > ~7906 for float64).
-        # Use N=8000 to stay memory-safe but trigger the check.
+    def test_large_n_emits_warning(self, monkeypatch):
+        # N = 8001 needs a 512 MB output matrix (> 500 MB).  The warning must be
+        # given before that matrix is allocated, so the allocation is replaced by
+        # a sentinel and nothing large is built.  (The test used to allocate the
+        # matrix for real and swallow a MemoryError; IA-35, FX-27.)
         N = 8001
         T = 2
-        # Only allocate a tiny slice; mock the actual sequence computation
         seqs = np.zeros((N, T), dtype=np.int32)
+        real_zeros = np.zeros
+
+        class _AllocationReached(Exception):
+            pass
+
+        def guarded_zeros(shape, *args, **kwargs):
+            if tuple(np.atleast_1d(shape)) == (N, N):
+                raise _AllocationReached
+            return real_zeros(shape, *args, **kwargs)
+
+        monkeypatch.setattr(np, "zeros", guarded_zeros)
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            try:
+            with pytest.raises(_AllocationReached):
                 seq_dist_hamming(seqs)
-            except MemoryError:
-                pass  # expected on low-memory machines
         # There should be a UserWarning about memory
         oom_warnings = [
             x for x in w if issubclass(x.category, UserWarning) and "MB" in str(x.message)
@@ -404,7 +418,9 @@ class TestPlotConsensusSmokeNoGeopandas:
         sys.modules["matplotlib.pyplot"] = None  # type: ignore
 
         try:
-            with pytest.raises(ImportError):
+            # Name matplotlib, so that a missing geopandas cannot satisfy the check
+            # (IA-35, tests A suspected item, confirmed by reading).
+            with pytest.raises(ImportError, match="matplotlib is required"):
                 flx.plot_consensus_frequency(
                     None,
                     [0.1, 0.5, 0.9],

@@ -24,6 +24,7 @@ from ._utils import (
     validate_integer_parameter,
     warn_at_caller,
 )
+from .helpers import cluster_pool
 
 
 def _validate_scan_common(ralpha: float, clustersize: int, clusterradius: float) -> None:
@@ -106,8 +107,8 @@ def warn_exact_flexible_large_k(
     ORIGINAL scans enumerate connected clusters without the RESTRICTED
     middle-p screen. Their practical expansion universe depends jointly on K,
     the effective maximum cluster depth, and the number of repeated scans.
-    The pruning heuristics that previously hid this cost are off by default
-    because they can return suboptimal clusters (2026-06 audit, CC-1/F-7b).
+    The pruning heuristics that would hide this cost are off by default
+    because they can return suboptimal clusters.
     """
     if str(scanmethod).upper() != "FLEXIBLE" or str(stattype).upper() != "ORIGINAL" or K is None:
         return
@@ -135,11 +136,11 @@ def warn_pruning_heuristics_enabled(
 ) -> None:
     """Warn once per call that an enabled pruning heuristic can lose the true maximum.
 
-    ``greedy_upper_bound`` is not a valid upper bound (2026-06 audit, re-measured
-    2026-09-02: ``enable_frame_ub_prune`` lowered the reported maximum in 144 of
-    7,056 scans).  Both options are documented as opt-in speed heuristics that may
-    return suboptimal clusters; the warning makes that discoverable at the call
-    site (D5).  Circular scans ignore both flags, so they stay silent.
+    ``greedy_upper_bound`` is not a valid upper bound (``enable_frame_ub_prune``
+    lowered the reported maximum in 144 of 7,056 measured scans).  Both options
+    are documented as opt-in speed heuristics that may return suboptimal
+    clusters; the warning makes that visible at the call site.  Circular scans
+    ignore both flags, so they stay silent.
     """
     if str(scanmethod).upper() != "FLEXIBLE":
         return
@@ -174,10 +175,11 @@ _VALID_SCANMETHOD = frozenset({"FLEXIBLE", "CIRCULAR"})
 _VALID_STATTYPE = frozenset({"RESTRICTED", "ORIGINAL"})
 _VALID_CLUSTERTYPE = frozenset({"HOT", "COLD", "BOTH"})
 _VALID_SCHEDULER_BACKEND = frozenset({"ATOMIC", "WORK_STEAL"})
-# Null distribution used to rank secondary clusters (MC-6 / DEF-STOP).
+# Null distribution used to rank secondary clusters.
 # "FULL" reuses the unconditional full-region primary null (paper-faithful
-# default); "CONDITIONAL" recomputes it over non-overlapping windows (prior,
-# anti-conservative behaviour, kept for back-compat).
+# default); "CONDITIONAL" recomputes it over the windows of the primary's family
+# that avoid the detected areas -- a nested family, so on identical
+# replicates its maxima never exceed the full ones (anti-conservative, opt-in).
 _VALID_SECONDARY_NULL = frozenset({"FULL", "CONDITIONAL"})
 
 # Fixed seed used for the CRN (Common Random Numbers) stream when crn=True and the
@@ -211,6 +213,17 @@ def _normalize_model_and_rantype(model: str, rantype: str | None) -> tuple[str, 
             f"Valid options: {_VALID_RANTYPE[model_u]}"
         )
     return model_u, rantype_u
+
+
+def warn_circular_prefix_ties(method: str, description: Any, cap: int) -> None:
+    if method == "CIRCULAR" and isinstance(description, dict):
+        first = int(description.get("circular_first_tied_prefix", 0))
+        if 0 < first <= cap:
+            warn_at_caller(
+                f"CIRCULAR prefixes of size {first} or greater can split equally distant "
+                "neighbours within K. Their area-index ordering can change the maximum "
+                "under row relabelling."
+            )
 
 
 def _normalize_scanmethod_and_stattype(scanmethod: str, stattype: str) -> tuple[str, str]:
@@ -281,7 +294,11 @@ def _normalize_names(names: Sequence[str] | None, N: int) -> list[str] | None:
     names_list = list(names)
     if len(names_list) != int(N):
         raise ValueError(f"names must have length N ({int(N)}), got {len(names_list)}")
-    return names_list
+    # Labels are copied into results, which must serialise to strict JSON.
+    for position, value in enumerate(names_list):
+        if not isinstance(value, str):
+            raise ValueError(f"names[{position}] must be a string label, got {value!r}")
+    return [str(value) for value in names_list]
 
 
 def _normalize_secondary_limit(secondary: int | str | None, N: int) -> int | None:
@@ -343,6 +360,10 @@ def _build_base_settings(
         "mc_alpha": mc_alpha_f,
     }
     if mc_progress is not None:
+        # Checked here, before the primary scan, rather than inside the native
+        # Monte Carlo loop.
+        if not callable(mc_progress):
+            raise TypeError(f"mc_progress must be callable or None, got {mc_progress!r}")
         settings["mc_progress"] = mc_progress
     if mc_progress_every is not None:
         settings["mc_progress_every"] = validate_integer_parameter(
@@ -508,6 +529,28 @@ def _normalize_geodataframe_area_ids(gdf: Any, id_col: str) -> list[int]:
     return ids
 
 
+def _cross_model_denominator_error(
+    model: str, expected: object | None, population: object | None
+) -> str | None:
+    """The one message for passing the other model's denominator."""
+    if model == "BINOMIAL" and expected is not None:
+        if population is not None:
+            return (
+                "model='BINOMIAL': provide only 'population'. "
+                "Parameter 'expected' is not accepted for BINOMIAL."
+            )
+        return (
+            "model='BINOMIAL' requires 'population'. "
+            "Parameter 'expected' is not accepted for BINOMIAL."
+        )
+    if model != "BINOMIAL" and population is not None:
+        return (
+            "model='POISSON': the 'population' parameter is not accepted for POISSON. "
+            "Use 'expected' instead."
+        )
+    return None
+
+
 def _validate_denominator(
     model: str,
     expected: npt.ArrayLike | None,
@@ -541,17 +584,10 @@ def _validate_denominator(
     np.ndarray
         Validated denominator array as float64.
     """
+    message = _cross_model_denominator_error(model, expected, population)
+    if message is not None:
+        raise ValueError(message)
     if model == "BINOMIAL":
-        if expected is not None and population is not None:
-            raise ValueError(
-                "model='BINOMIAL': provide only 'population'. "
-                "Parameter 'expected' is not accepted for BINOMIAL."
-            )
-        if expected is not None:
-            raise ValueError(
-                "model='BINOMIAL' requires 'population'. "
-                "Parameter 'expected' is not accepted for BINOMIAL."
-            )
         if population is None:
             raise ValueError(
                 "model='BINOMIAL' requires the 'population' parameter. "
@@ -570,10 +606,6 @@ def _validate_denominator(
             raise ValueError(
                 "model='POISSON' requires the 'expected' parameter. "
                 "Provide an array of expected counts (positive floats) matching observed length."
-            )
-        if population is not None:
-            raise ValueError(
-                "model='POISSON': 'population' parameter is not accepted. Use 'expected' instead."
             )
         arr_exp = validate_expected_array(expected, name="expected", allow_zero=False)
 
@@ -647,7 +679,8 @@ def _run_one_slice(t: int, ctx: _SeriesSliceContext, prev_result: object = None)
     core = ctx.core_module if ctx.core_module is not None else _require_core()
 
     n_jobs_eff = ctx.n_jobs_centers
-    if ctx.max_workers > 1 or ctx.both_parallel:
+    # both_parallel caps centre threads only for BOTH, as in scan().
+    if ctx.max_workers > 1 or (ctx.both_parallel and ctx.clustertype == "BOTH"):
         n_jobs_eff = 1
 
     base_settings = _build_base_settings(
@@ -685,10 +718,8 @@ def _run_one_slice(t: int, ctx: _SeriesSliceContext, prev_result: object = None)
 
     # Warm-start: prioritize centers from previous slice
     if bool(ctx.warm_start) and int(t) > 0 and prev_result is not None:
-        from .sequence._utils import _extract_clusters_for_timepoint
-
         prio_set: set[int] = set()
-        for _, areas in _extract_clusters_for_timepoint(prev_result):
+        for areas in cluster_pool(prev_result, exact_dedup=False):
             prio_set.update(areas)
         prio = sorted(prio_set)
         if prio:
@@ -717,7 +748,7 @@ def _run_one_slice(t: int, ctx: _SeriesSliceContext, prev_result: object = None)
         _half_ralpha = float(base_settings["ralpha"]) / 2.0
         settings_hot["ralpha"] = _half_ralpha
         settings_cold["ralpha"] = _half_ralpha
-    # MC-3 (Option A): emit each direction's full-region null-max array so
+    # Emit each direction's full-region null-max array so
     # _build_both_result can rank the envelope against the combined two-sided null
     # max(hot_sim_max, cold_sim_max). Both sub-scans share base_settings (hence
     # seed + time_index), so replicate b aligns across directions under CRN.
@@ -746,4 +777,9 @@ def _run_one_slice(t: int, ctx: _SeriesSliceContext, prev_result: object = None)
     res_cold = _finalize_direction_result(
         raw_cold, clustertype="COLD", names=ctx.names, provenance=None
     )
-    return cast(dict[str, Any], _build_both_result(res_hot, res_cold))
+    return cast(
+        dict[str, Any],
+        _build_both_result(
+            res_hot, res_cold, secondary_p_stop=base_settings.get("secondary_p_stop")
+        ),
+    )

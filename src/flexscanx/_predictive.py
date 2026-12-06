@@ -48,6 +48,21 @@ def cv_glm_gain(
     dict
         Keys: ``'d_ll'`` (mean log-likelihood gain), ``'d_dev'`` (deviance gain),
         ``'folds'`` (list of per-fold records with fold index and per-fold gains).
+
+    Notes
+    -----
+    The folds split the areas but not the choice of *membership*. A membership
+    taken from a scan of the same data was selected because it fits those data,
+    so its "out-of-fold" gain is optimistic: it is a descriptive measure, not an
+    unbiased estimate of predictive gain or a test of the cluster.
+    Re-run the scan inside each training fold for an honest estimate.
+
+    Unlike ``scan``, which rejects them, POISSON *expected* values of zero are
+    accepted. In a test fold, an area with expected 0 has mean 0 under both
+    models, so its term is the same in both log-likelihoods and cancels from the
+    gain; in a training fold its observed count still enters its group's rate. A
+    group (members or non-members) whose training expected total is 0 is given
+    the overall training rate.
     """
     model_u = str(model).strip().upper()
     if model_u not in {"POISSON", "BINOMIAL"}:
@@ -62,6 +77,9 @@ def cv_glm_gain(
         exp = validate_expected_array(expected, allow_zero=True)
     membership_raw = np.asarray(membership)
     if membership_raw.dtype.kind not in "biu":
+        raise ValueError("membership must contain only 0 or 1")
+    # Check before narrowing: int8 wraps 256 and 257 to 0 and 1.
+    if np.any((membership_raw != 0) & (membership_raw != 1)):
         raise ValueError("membership must contain only 0 or 1")
     x = membership_raw.astype(np.int8, copy=False)
     if obs.ndim != 1 or exp.ndim != 1 or x.ndim != 1:
@@ -84,6 +102,7 @@ def cv_glm_gain(
     rng.shuffle(idx)
     folds = np.array_split(idx, k_valid)
     records: list[dict[str, float]] = []
+    gains = []
     eps = 1e-12
 
     for fold_idx, test_idx in enumerate(folds):
@@ -107,25 +126,37 @@ def cv_glm_gain(
             ll0 = float(np.sum(y_test * np.log(p0) + (m_test - y_test) * np.log(1.0 - p0)))
             p1 = np.where(x[test_idx] == 1, p_a, p_b)
             ll1 = float(np.sum(y_test * np.log(p1) + (m_test - y_test) * np.log(1.0 - p1)))
+            gain = ll1 - ll0
         else:
-            rate0 = (n_t / m_t) if m_t > 0 else 0.0
-            rate_b = (n_b / m_b) if m_b > 0 else rate0
-            rate_a = (n_a / m_a) if m_a > 0 else rate0
-            mu0 = exp[test_idx] * rate0
-            mu1 = exp[test_idx] * np.where(x[test_idx] == 1, rate_a, rate_b)
+            # The fitted mean is representable even when the rate alone overflows.
+            rate0 = (np.longdouble(n_t) / m_t) if m_t > 0 else np.longdouble(0)
+            rate_b = (np.longdouble(n_b) / m_b) if m_b > 0 else rate0
+            rate_a = (np.longdouble(n_a) / m_a) if m_a > 0 else rate0
+            mu0 = exp[test_idx].astype(np.longdouble) * rate0
+            rate1 = np.where(x[test_idx] == 1, rate_a, rate_b)
+            mu1 = exp[test_idx] * rate1
             y_test = obs[test_idx]
             ll0 = float(np.sum(y_test * np.log(mu0 + eps) - mu0))
             ll1 = float(np.sum(y_test * np.log(mu1 + eps) - mu1))
 
+            # Subtract paired contributions before narrowing the reported likelihoods.
+            # log1p retains close predictions; log differences cover a large decrease.
+            delta = exp[test_idx] * (rate1 - rate0)
+            close = np.abs(delta) <= 0.5 * (mu0 + eps)
+            log_ratio = np.log(mu1 + eps) - np.log(mu0 + eps)
+            log_ratio[close] = np.log1p(delta[close] / (mu0[close] + eps))
+            gain = np.sum(y_test * log_ratio - delta)
+
+        gains.append(gain)
         records.append(
             {
                 "fold": int(fold_idx + 1),
                 "ll_with": ll1,
                 "ll_base": ll0,
-                "d_ll": ll1 - ll0,
-                "d_dev": 2.0 * (ll1 - ll0),
+                "d_ll": float(gain),
+                "d_dev": float(2 * gain),
             }
         )
 
-    d_ll = float(np.mean([record["d_ll"] for record in records])) if records else float("nan")
+    d_ll = float(np.mean(gains, dtype=np.longdouble))
     return {"d_ll": d_ll, "d_dev": 2.0 * d_ll, "folds": records}

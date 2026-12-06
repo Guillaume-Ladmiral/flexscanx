@@ -5,7 +5,7 @@ import flexscanx as flx
 
 
 def make_simple_grid(n=15):
-    """Create a simple n x n grid with queen adjacency."""
+    """Create a simple n x n grid with rook (4-neighbour) adjacency."""
     coords = np.array([[i, j] for i in range(n) for j in range(n)], dtype=float)
     from flexscanx.graph import csr_from_dense
 

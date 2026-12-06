@@ -6,6 +6,7 @@ in all Python outputs (DataFrame, summarize_result, CSV export).
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import flexscanx._core as core
 from flexscanx.summary import clusters_to_dataframe, summarize_result, write_clusters_csv
@@ -36,6 +37,8 @@ def test_poisson_rr_consistent_across_dataframe_summary_csv(tmp_path):
     settings = {"ralpha": 0.2, "clustersize": 3}
     result = core.ScanSlice(handle, observed, expected, settings)
     rate_ratio = result["Rate_Ratio"]
+    # (10/5)/(8/15) for cluster {1}; the layers below must carry this value (IA-35).
+    assert rate_ratio == pytest.approx(3.75, rel=1e-12)
 
     df = clusters_to_dataframe(result, include_time=False)
     assert df.iloc[0]["RR"] == rate_ratio, "DataFrame RR mismatch"

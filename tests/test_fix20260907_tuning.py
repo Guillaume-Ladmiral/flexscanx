@@ -105,10 +105,20 @@ def test_api_reference_states_the_scaled_min_defaults() -> None:
     text = (REPO_ROOT / "API_REFERENCE.md").read_text(encoding="utf-8")
     assert "# Default: max(8, 1)" not in text
     assert "# Default: max(5, 1)" not in text
-    assert "K_min=None,              # Default: max(2, min(8, round(25% of N)))" in text
+    # IA-42: the K_min floor is 1 + require_K_gt_S (it read "max(2, ...)").
+    assert (
+        "K_min=None,              # Default: max(1 + require_K_gt_S, min(8, round(25% of N)))"
+        in text
+    )
     assert "S_min=None,              # Default: max(1, min(5, round(6% of N)))" in text
     # The documented rule is the implemented rule.
-    for n in (9, 25, 36, 64, 100):
+    from flexscanx.tuning import _normalize_tuning_bounds
+
+    for n in (4, 9, 25, 36, 64, 100):
         _k0, _s0, k_min, s_min = _defaults(n)
         assert k_min == max(2, min(8, round(0.25 * n)))
         assert s_min == max(1, min(5, round(0.06 * n)))
+        k_min_loose = _normalize_tuning_bounds(
+            N=n, K_start=None, S_start=None, K_min=None, S_min=None, require_K_gt_S=False
+        )[2]
+        assert k_min_loose == max(1, min(8, round(0.25 * n)))

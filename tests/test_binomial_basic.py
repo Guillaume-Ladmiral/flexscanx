@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import flexscanx as p
 
@@ -24,5 +25,20 @@ def test_binomial_flexible_restricted_hot():
         ralpha=0.2,
         K=3,
     )
-    assert isinstance(res, dict)
-    assert "area" in res and len(res["area"]) >= 1
+
+    # Exact answer (IA-35, tests A F10: "len(area) >= 1" accepted any cluster).
+    # Binomial LLR of {1}: 5 of 20 inside, 3 of 40 outside, 8 of 60 overall.
+    def xlogx(a, b):
+        return a * np.log(a / b) if a > 0 else 0.0
+
+    n, m, total_n, total_m = 5, 20, 8, 60
+    llr = (
+        xlogx(n, m)
+        + xlogx(m - n, m)
+        + xlogx(total_n - n, total_m - m)
+        + xlogx(total_m - m - (total_n - n), total_m - m)
+        - xlogx(total_n, total_m)
+        - xlogx(total_m - total_n, total_m)
+    )
+    assert res["area"] == [1]
+    assert res["stats"] == pytest.approx(llr, rel=1e-12)

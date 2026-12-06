@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import flexscanx._core as core
 from flexscanx import scan
@@ -18,15 +19,21 @@ def test_binomial_middle_p_upper_extreme_p_near_zero():
 
 
 def test_binomial_middle_p_lower_extreme_p_near_one():
-    """binom_cdf complement fix: recurrence underflow prevented for large p."""
-    # Before the fix: binom_cdf(49, 50, 0.99) returns 0 due to underflow (pmf0=0.01^50≈0).
-    # After fix: complement path binom_cdf(49,50,0.99) = 1 - binom_cdf(0,50,0.01) ≈ 0.395.
-    # The midp identity lo+hi==1 verifies the fix (tested more precisely in _lower_plus_upper).
+    """The binomial lower mid-p does not underflow when p is close to 1."""
+    # History: the native binom_cdf, removed as dead code in IA-33, once summed a
+    # recurrence starting from (1 - p)^n, which underflows (0.01^50 at n = 50, p = 0.99)
+    # and returned 0 instead of 1 - 0.99^50 = 0.395.  The exact values below guard the
+    # live mid-p functions against the same failure; the identity lo + hi == 1 cannot,
+    # because some branches compute one tail as 1 minus the other (IA-35, tests A F4).
     n = 1000
     p = 0.9999
-    # k = n (all observations): lower-tail middle-p = F(n) - 0.5*PMF(n) ≈ 1 - 0.5*p^n ≈ 1
+    # k = n (all observations): lower-tail middle-p = F(n) - 0.5*PMF(n) = 1 - 0.5*p^n,
+    # and p^n = 0.9999^1000 = exp(-0.10005) = 0.9048, so the value is 0.5476 (not ~1).
+    # A range check also accepted the underflow result 0 this test guards against
+    # (IA-35, tests A F4).
     result_k_n = core.binomial_middle_p_lower(n, n, p)
-    assert 0.0 <= result_k_n <= 1.0
+    assert result_k_n == pytest.approx(1.0 - 0.5 * p**n, rel=1e-12)
+    assert result_k_n == pytest.approx(0.5475835532207218, rel=1e-12)
 
     # k = 0 (no observations): lower-tail middle-p = 0.5*P(X=0) = 0.5*(1-p)^n ≈ tiny
     result_k_0 = core.binomial_middle_p_lower(0, n, p)
@@ -169,11 +176,14 @@ def test_scan_results_unchanged_cold_spot():
 
 
 def test_stats_monotone_wrt_clustersize_hot():
+    # A hot pair {2, 3}: raising clustersize from 1 to 2 must strictly raise the
+    # statistic.  (The old data were rejected by the RESTRICTED gate, so both
+    # runs returned 0 and the check was 0 >= 0; IA-35, tests A F3.)
     coords = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]])
     row_ptr = [0, 1, 3, 5, 6]
     col_idx = [1, 0, 2, 1, 3, 2]
-    observed = [1, 6, 0, 0]
-    expected = [1.0, 5.0, 1.0, 1.0]
+    observed = [1, 9, 9, 1]
+    expected = [3.0, 4.0, 4.0, 3.0]
     res1 = scan(
         coords=coords,
         adjacency=(row_ptr, col_idx),
@@ -202,7 +212,5 @@ def test_stats_monotone_wrt_clustersize_hot():
         simcount=0,
         knn_method="graph",
     )
-    assert isinstance(res1, dict) and isinstance(res2, dict)
-    s1 = float(res1.get("stats", 0.0))
-    s2 = float(res2.get("stats", 0.0))
-    assert s2 >= s1 - 1e-12
+    assert res1["area"] == [2] and res2["area"] == [2, 3]
+    assert 0.0 < res1["stats"] < res2["stats"]

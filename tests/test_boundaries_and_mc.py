@@ -23,8 +23,10 @@ def test_clustersize_one_poisson():
         ralpha=0.2,
         K=3,
     )
-    assert isinstance(res, dict)
-    assert "area" in res and len(res["area"]) == 1
+    # Which area, and its LLR (IA-35, tests A F10: only the size was checked).
+    # Null mean 5*20/15 per area; LLR({1}) = 10 ln(10/(20/3)) + 10 ln(10/(40/3)).
+    assert res["area"] == [1]
+    assert res["stats"] == pytest.approx(10 * np.log(1.5) + 10 * np.log(0.75), rel=1e-12)
 
 
 def test_extreme_zero_inputs():
@@ -61,7 +63,9 @@ def test_extreme_zero_inputs():
         ralpha=0.2,
         K=2,
     )
-    assert float(res_b.get("stats", 0.0)) == 0.0
+    # No `.get` default that a missing key would satisfy (IA-35, tests A F10).
+    assert res_b["stats"] == 0.0
+    assert res_b["area"] == []
 
 
 def test_mc_seed_effect_poisson():
@@ -141,7 +145,9 @@ def test_k_equals_n_and_radius():
         K=4,
         clusterradius=0.5,
     )
-    assert "area" in res and len(res["area"]) == 1
+    # Null mean 5*19/20 = 4.75; LLR({1}) = 10 ln(10/4.75) + 9 ln(9/14.25).
+    assert res["area"] == [1]
+    assert res["stats"] == pytest.approx(10 * np.log(10 / 4.75) + 9 * np.log(9 / 14.25), rel=1e-12)
 
 
 def test_series_both_mode_poisson():

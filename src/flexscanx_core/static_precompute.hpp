@@ -12,22 +12,20 @@ struct CSR {
 
 enum class KNNMode {
   K_FIXED = 0, // fixed top-K
-  K_REFILL = 1 // refill to K from farther neighbors when some are excluded (guardrailed)
+  K_REFILL = 1 // precomputes an extended list (guardrailed); no search uses it
 };
 
 struct Precompute {
   int N{};
-  int K{};            // KNN size per center
-  double radius{};    // cluster radius bound (Euclidean); inf => disabled
-  double radius_sq{}; // squared radius for fast comparisons
+  int K{};         // KNN size per center
+  double radius{}; // cluster radius bound (Euclidean); inf => disabled
 
   std::vector<double> x; // coords
   std::vector<double> y;
   CSR csr;
 
   // Per-center KNN universe (indices and distances)
-  std::vector<std::vector<int>> knn_idx;    // top-K indices (sorted)
-  std::vector<std::vector<float>> knn_dist; // top-K squared distances (sorted, float32)
+  std::vector<std::vector<int>> knn_idx; // top-K indices (sorted)
 
   // Optional extended neighbor lists for refill mode (distance-sorted)
   // Contains the first K + refill_extra neighbors only (not all N), to avoid O(N^2) builds.
@@ -35,10 +33,13 @@ struct Precompute {
 
   // Per-center flag: 1 when the K-th and (K+1)-th nearest neighbours are exactly
   // equidistant and inside the radius, so the K-limited universe boundary falls
-  // inside a tied distance group and is resolved by area index (FXA-187 / D4).
+  // inside a tied distance group and is resolved by area index.
   // Relabelling the input rows can then change which neighbour enters the
   // universe; the Python layer warns when any center is flagged.
   std::vector<char> knn_tie_at_boundary;
+  // Smallest prefix size at which a circular window can split an internal
+  // group of equally distant neighbours. The centre always comes first.
+  std::vector<int> first_tied_prefix;
 
   int knn_tie_boundary_count() const {
     int count = 0;

@@ -17,6 +17,8 @@ VALID_ENTRY = {
     "mu": 1.0,
     "sigma": 0.5,
     "alpha": 0.05,
+    # floor(0.05 * 21) / 21: the level the tie-aware threshold attains (IA-01).
+    "alpha_attainable": 1 / 21,
     "n_sims": 20,
 }
 
@@ -131,6 +133,9 @@ def test_seeded_calibration_still_uses_integrity_checked_cache(monkeypatch, tmp_
         "K": 2,
         "clustersize": 2,
         "n_sims": 2,
+        # A finite level-alpha threshold needs alpha * (n_sims + 1) >= 1; only
+        # finite thresholds are cached (IA-01).
+        "alpha": 0.5,
         "seed": 42,
     }
 

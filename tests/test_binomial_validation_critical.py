@@ -97,7 +97,15 @@ def test_binomial_valid_observed_equals_population():
         clustersize=3,
         simcount=0,
     )
-    assert result is not None
+    # The saturated areas are usable, not just accepted (IA-35, tests A F10): the
+    # cluster is two areas with 10 of 10, and its LLR is finite (the p = 1 cell
+    # contributes 0, not log 0):  56 ln(56/80) + 24 ln(24/80) - 76 ln(76/100) - 24 ln(24/100).
+    assert result["area"] == [1, 10]
+    assert all(observed[a - 1] == population[a - 1] for a in result["area"])
+    expected_llr = (
+        56 * np.log(56 / 80) + 24 * np.log(24 / 80) - 76 * np.log(76 / 100) - 24 * np.log(24 / 100)
+    )
+    assert result["stats"] == pytest.approx(expected_llr, rel=1e-12)
 
 
 def test_binomial_population_rejects_values_above_native_integer_range():

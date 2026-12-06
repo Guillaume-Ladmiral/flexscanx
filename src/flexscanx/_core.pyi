@@ -63,10 +63,11 @@ def version() -> str:
     ...
 
 def source_digest() -> str:
-    """Return the build-time SHA-256 digest of the native sources (FXA-168).
+    """Return the build-time SHA-256 digest of the native sources.
 
     Computed by CMake over the sorted ``"<relative path>\n<sha256>\n"`` records of
-    every ``src/flexscanx_core/*.cpp|*.hpp|*.in`` file plus ``CMakeLists.txt``.
+    every ``.cpp``, ``.hpp`` and ``.in`` file under ``src/flexscanx_core/`` (subfolders
+    included) plus ``CMakeLists.txt``.
     """
     ...
 
@@ -91,8 +92,8 @@ def BuildStatic(
     - col_idx: CSR column-index array.
     - K: KNN horizon (number of nearest neighbours per centre).
     - radius: maximum cluster radius (default inf).
-    - knn_mode: 'K_REFILL' (default) or 'K_FIXED'.
-    - knn_refill_force: force-enable refill even on large N.
+    - knn_mode: 'K_REFILL' (default) or 'K_FIXED'; identical scan results.
+    - knn_refill_force: build the K_REFILL extended list even on large N.
 
     Returns an opaque handle suitable for DescribeStatic / ScanSlice.
     """
@@ -104,9 +105,10 @@ def DescribeUniverse(
     """Return the effective per-centre universe the scan cores see (debug/verification).
 
     Keys: 'center', 'flexible' (sorted 0-based indices admitted by build_universe),
-    'circular_order' (distance-ordered indices used by the circular scanner) and
-    'circular_dist2' (their squared distances).  ``excluded`` masks areas already
-    detected (secondary search).  Not part of the public inference surface (U-6).
+    'circular_order' (distance-ordered indices used by the circular scanner),
+    'circular_dist' (Euclidean distances) and 'circular_dist2' (their binary64
+    squares, which can underflow or overflow).  ``excluded`` masks areas already
+    detected (secondary search).  Not part of the public inference surface.
     """
     ...
 
@@ -115,7 +117,8 @@ def DescribeStatic(handle: ScanHandle) -> dict[str, Any]:
 
     Keys: 'N', 'K', 'radius', 'knn_mode', 'refill_enabled', 'has_refill_data',
     'knn_tie_boundary_centers' (centres whose K-th and (K+1)-th nearest
-    neighbours are exactly equidistant, FXA-187).
+    neighbours are exactly equidistant), circular_tie_interior_centers, and
+    circular_first_tied_prefix (zero when no interior prefix can split a tie).
     """
     ...
 

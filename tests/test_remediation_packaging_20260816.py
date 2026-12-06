@@ -10,7 +10,10 @@ import sys
 import textwrap
 from pathlib import Path
 
-import tomllib
+try:  # Python 3.11+
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10: pytest itself depends on tomli there
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -185,17 +188,17 @@ def test_published_test_extra_has_no_unowned_traminex_distribution_dependency():
     test_dependencies = pyproject["project"]["optional-dependencies"]["test"]
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    repository_contract = (ROOT / "tests" / "test_repository_contracts.py").read_text(
-        encoding="utf-8"
-    )
 
     assert not any(dependency.startswith("traminex") for dependency in test_dependencies)
     assert any(dependency.startswith("mypy>=") for dependency in test_dependencies)
     assert 'python -m pip install -e ".[plot]" pytest' in ci
     assert re.search(r"TRAMINEX_REF:\s*[0-9a-f]{40}", ci)
     assert 'checkout --detach "${TRAMINEX_REF}"' in ci
-    assert "traminex" not in test_dependencies
-    assert 'assert "traminex" not in test_dependencies' in repository_contract
+    # No requirement string names traminex in any form.  (IA-35, tests B F13: the
+    # old list-membership check could only match an entry spelled exactly
+    # "traminex", and the next line asserted that another test file contained this
+    # assertion's text; that file's own check runs on its own.)
+    assert not any("traminex" in dependency.lower() for dependency in test_dependencies)
     assert "does not declare a traminex distribution" in readme
 
 

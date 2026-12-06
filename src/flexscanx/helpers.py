@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import numbers
 from typing import Any, Sequence, cast
 
 from ._utils import validate_integer_parameter, warn_at_caller
@@ -50,27 +51,16 @@ def cluster_pool(result: Any, exact_dedup: bool = True) -> list[frozenset[int]]:
     """Extract a pool of clusters (as frozensets of integer area IDs).
 
     - Pools HOT and COLD; ignores primary/secondary distinction.
+    - For a BOTH result, and for every BOTH entry of a ``scan_series`` result,
+      pools the clusters of both directional branches.
     - Removes empty clusters and exact duplicate sets when exact_dedup=True.
     - For overlap-based deduplication, apply merge_overlapping_clusters(...) explicitly.
+    - The pool is diagnostic: it applies no significance filter. Use
+      ``filter_significant_clusters`` for clusters that pass a decision rule.
     """
-    # Tabular/significance surfaces deliberately flatten a BOTH envelope to its
-    # two-sided primary.  This helper has a different, long-standing contract:
-    # it is a diagnostic pool of every HOT and COLD branch cluster.
-    if (
-        isinstance(result, dict)
-        and str(result.get("type", "")).upper() == "BOTH"
-        and (isinstance(result.get("hot"), dict) or isinstance(result.get("cold"), dict))
-    ):
-        rows = []
-        for direction in ("hot", "cold"):
-            branch = result.get(direction)
-            if isinstance(branch, dict):
-                rows.extend(_flatten_clusters(branch, include_time=False))
-    else:
-        rows = _flatten_clusters(result, include_time=False)
     out: list[frozenset[int]] = []
     seen: set[frozenset[int]] = set()
-    for r in rows:
+    for r in _pool_rows(result):
         area = r.get("area") or []
         s = frozenset(int(v) for v in area if v is not None)
         if not s:
@@ -81,6 +71,33 @@ def cluster_pool(result: Any, exact_dedup: bool = True) -> list[frozenset[int]]:
             seen.add(s)
         out.append(s)
     return out
+
+
+def _pool_rows(result: Any) -> list[dict]:
+    """Cluster rows for ``cluster_pool``: both branches of every BOTH envelope.
+
+    Tabular and significance surfaces deliberately flatten a BOTH envelope to its
+    two-sided primary.  ``cluster_pool`` has a different, long-standing contract:
+    it is a diagnostic pool of every HOT and COLD branch cluster, for a single
+    result and for each entry of a ``scan_series`` result alike.
+    """
+    if isinstance(result, dict) and isinstance(result.get("per_time"), list):
+        rows: list[dict] = []
+        for entry in result["per_time"]:
+            rows.extend(_pool_rows(entry))
+        return rows
+    if (
+        isinstance(result, dict)
+        and str(result.get("type", "")).upper() == "BOTH"
+        and (isinstance(result.get("hot"), dict) or isinstance(result.get("cold"), dict))
+    ):
+        rows = []
+        for direction in ("hot", "cold"):
+            branch = result.get(direction)
+            if isinstance(branch, dict):
+                rows.extend(_flatten_clusters(branch, include_time=False))
+        return rows
+    return _flatten_clusters(result, include_time=False)
 
 
 def _passes_significance(d: dict, *, alpha: float | None, tau: float | None) -> bool:
@@ -97,7 +114,10 @@ def _passes_significance(d: dict, *, alpha: float | None, tau: float | None) -> 
             raise ValueError(f"cluster stats must be numeric or None, got {st!r}") from exc
         if not math.isfinite(stats_f):
             raise ValueError(f"cluster stats must be finite, got {st!r}")
-        return stats_f >= tau
+        # Strict: a statistic tied with tau is not significant.  With tau from
+        # calibrate_llr_threshold this is exactly the Monte Carlo rule
+        # rank / (B + 1) <= alpha on the calibration sample.
+        return stats_f > tau
     return True
 
 
@@ -131,8 +151,21 @@ def filter_significant_clusters(
 ) -> list[frozenset[int]]:
     """Return cluster sets filtered by significance/size/radius.
 
-    - If a result dict is provided, flattens clusters and filters by p<=alpha and stats>=tau,
-      then enforces max_radius using each cluster's max_dist metadata.
+    - If a result dict is provided, flattens clusters and keeps those with ``pval <= alpha``
+      (the Monte Carlo rule; untested clusters with ``pval=None`` are dropped) and, when
+      *tau* is given, ``stats > tau``. Then enforces max_radius using each cluster's
+      max_dist metadata.
+    - *tau* is the threshold from ``calibrate_llr_threshold``: the decision ``stats > tau``
+      is tie-aware and equals the Monte Carlo rule ``rank / (B + 1) <= alpha`` on the
+      calibration sample. With exchangeable scores at fixed B its false-alarm probability
+      is at most the calibration's
+      ``alpha_attainable``. ``tau=float("inf")`` (no level-alpha threshold exists for
+      that number of replicates) admits nothing.
+    - That statement holds for a single-direction result whose direction matches the
+      calibration's ``clustertype``; calibration is one-sided (it rejects BOTH).  For a
+      BOTH result, filter ``result["hot"]`` and ``result["cold"]`` separately, each with
+      the tau calibrated for its own direction, as the restricted-LLR guidance vignette
+      does; one tau applied to the whole BOTH result does not control a two-sided level.
     - If a pool (list of frozensets) is provided, only min_size can be applied because
       radius metadata is not available on bare frozensets.
     """
@@ -148,8 +181,8 @@ def filter_significant_clusters(
             raise ValueError(f"alpha must be in [0,1], got {alpha}")
     if tau is not None:
         tau_f = float(tau)
-        if not math.isfinite(tau_f):
-            raise ValueError(f"tau must be finite, got {tau!r}")
+        if math.isnan(tau_f) or tau_f == -math.inf:
+            raise ValueError(f"tau must be finite or +inf, got {tau!r}")
     if min_size is not None:
         min_size_i = validate_integer_parameter(min_size, "min_size", minimum=1)
     if max_radius is not None:
@@ -251,7 +284,7 @@ def _integer_area_ids(gdf: Any, id_col: str) -> list[int]:
     Integers and their decimal string form are accepted (string identifier columns
     that hold numbers are common in exported boundary files); anything else raises
     a ``ValueError`` that names the column and the offending value instead of
-    Python's bare ``invalid literal for int()`` message (FXA-190).
+    Python's bare ``invalid literal for int()`` message.
     """
     if id_col not in getattr(gdf, "columns", []):
         raise ValueError(
@@ -264,8 +297,27 @@ def _integer_area_ids(gdf: Any, id_col: str) -> list[int]:
                 f"id_col '{id_col}' must contain integer area IDs matching the scan result; "
                 f"row {row} has the boolean {value!r}"
             )
-        try:
+        if isinstance(value, numbers.Integral):
             ids.append(int(value))
+            continue
+        if isinstance(value, numbers.Real):
+            # Integral floats (an integer column holding a NaN is stored as float)
+            # are accepted; truncation of 1.5 to 1 is not.
+            value_f = float(value)
+            if not math.isfinite(value_f):
+                raise ValueError(
+                    f"id_col '{id_col}' must contain integer area IDs; row {row} has "
+                    f"{value!r}, which is not finite"
+                )
+            if not value_f.is_integer():
+                raise ValueError(
+                    f"id_col '{id_col}' must contain integer area IDs; row {row} has "
+                    f"{value!r}, which is not an integer"
+                )
+            ids.append(int(value_f))
+            continue
+        try:
+            ids.append(int(str(value).strip()))
         except (TypeError, ValueError):
             raise ValueError(
                 f"id_col '{id_col}' must contain integer area IDs (or their decimal string "

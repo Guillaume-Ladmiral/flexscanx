@@ -137,8 +137,12 @@ class TestB5FrequencyPlot:
 
 
 class TestB5IndexPlot:
-    def test_iplot_preserves_input_row_order(self, traminex_mod):
-        """Row r of the image is input sequence r (matches sequence_index_plot)."""
+    def test_iplot_preserves_input_row_order(self):
+        """Row r of the image is input sequence r (matches sequence_index_plot).
+
+        Needs no traminex; it used to request the traminex fixture without using it,
+        so it was skipped needlessly when traminex was absent (IA-35, tests B F16).
+        """
         default_colors = {-1: "#4575b4", 0: "#f7f7f7", 1: "#d73027"}
         for name, seqs in FIXTURES.items():
             N, T = seqs.shape
@@ -152,11 +156,26 @@ class TestB5IndexPlot:
             np.testing.assert_allclose(img, expected, atol=1e-12, err_msg=name)
 
     def test_traminex_index_plot_uses_same_row_order(self, traminex_mod):
-        """traminex.sequence_index_plot imshows x.data in input order too."""
-        seqs = SYMMETRIC
-        sts = to_traminex_sts(traminex_mod, seqs)
-        fig, ax = traminex_mod.sequence_index_plot(sts)
-        data = np.asarray(ax.images[0].get_array())
-        plt.close(fig)
-        # The imshown code matrix is x.data, row r == input sequence r.
-        np.testing.assert_array_equal(data, sts.data)
+        """traminex.sequence_index_plot imshows x.data in input order too, and its
+        rows decode to the same states as flexscanx's seq_iplot rows.
+
+        IA-35 (tests B F16): the test used to call only traminex.
+        """
+        default_colors = {-1: "#4575b4", 0: "#f7f7f7", 1: "#d73027"}
+        for name, seqs in FIXTURES.items():
+            sts = to_traminex_sts(traminex_mod, seqs)
+            fig, ax = traminex_mod.sequence_index_plot(sts)
+            data = np.asarray(ax.images[0].get_array())
+            plt.close(fig)
+            # The imshown code matrix is x.data, row r == input sequence r.
+            np.testing.assert_array_equal(data, sts.data, err_msg=name)
+            traminex_states = np.asarray(sts.alphabet)[np.asarray(data, dtype=int)].astype(int)
+
+            fig, ax = seq_iplot(seqs)
+            img = np.asarray(ax.images[0].get_array(), dtype=float)
+            plt.close(fig)
+            flexscanx_states = np.full(seqs.shape, 99)
+            for state, color in default_colors.items():
+                flexscanx_states[np.all(np.isclose(img, to_rgb(color)), axis=-1)] = state
+            np.testing.assert_array_equal(flexscanx_states, traminex_states, err_msg=name)
+            np.testing.assert_array_equal(traminex_states, seqs, err_msg=name)

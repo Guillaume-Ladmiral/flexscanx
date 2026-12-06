@@ -32,7 +32,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-TRAMINEX_TESTED_COMMIT = "2cbb3472736d0ccce32a291241983a12b8921122"
+TRAMINEX_TESTED_COMMIT = "d391c3e4a149916c0c15bf6601d6f760af6286a8"
 
 _TRAMINEX_MISSING = (
     "traminex is not importable; sequence parity tests need it at test time. "

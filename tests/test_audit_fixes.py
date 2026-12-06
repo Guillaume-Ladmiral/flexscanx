@@ -82,7 +82,10 @@ class TestNegativeCountValidation:
             model="POISSON",
             simcount=0,
         )
-        assert result is not None
+        # The zero counts enter the totals (IA-35, tests A F10): area 4 (12 cases,
+        # expected 10) is the hot cluster.
+        assert result["area"] == [4]
+        assert (result["n_case"], result["expected"]) == (12.0, 10.0)
 
     def test_scan_series_rejects_negative_counts(self):
         """scan_series() should raise ValueError for negative observed counts."""
@@ -170,7 +173,10 @@ class TestExpectedPopulationValidation:
             model="BINOMIAL",
             simcount=0,
         )
-        assert result is not None
+        # The population is used as the binomial denominator (IA-35, tests A F10):
+        # every area has the same rate 10/100, so no window is in excess.
+        assert result["area"] == []
+        assert result["stats"] == 0.0
 
     def test_binomial_rejects_expected_parameter(self):
         """BINOMIAL model should reject 'expected'; only 'population' is accepted."""

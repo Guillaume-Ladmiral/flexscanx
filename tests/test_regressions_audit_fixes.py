@@ -69,7 +69,12 @@ def test_extract_sequences_with_real_both_series_output() -> None:
         secondary="ALL",
     )
 
-    seqs, ids = extract_sequences(result, include_type="both")
+    # simcount=0: every cluster is untested, so the default significance filter
+    # encodes none of them and says why (IA-07).  alpha=None encodes the detected
+    # clusters; the matrix then describes detection, not significance.
+    with pytest.raises(ValueError, match="No significant cluster areas"):
+        extract_sequences(result, include_type="both")
+    seqs, ids = extract_sequences(result, include_type="both", alpha=None)
     assert seqs.shape[1] == observed.shape[0]
     assert seqs.shape[0] == len(ids)
     assert seqs.dtype == np.int8

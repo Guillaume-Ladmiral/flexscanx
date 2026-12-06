@@ -58,7 +58,27 @@ def test_morans_I_within_binomial_smoke():
     col_idx = [1, 0, 2, 1, 3, 2]
     membership = [1, 1, 0, 0]
     moran_I = morans_I_within(obs, pop, row_ptr, col_idx, membership, model="BINOMIAL")
+    # Two connected members give -1 whatever the data (deviations +a and -a), so
+    # this alone cannot see the binomial residuals (IA-35).
     assert moran_I == pytest.approx(-1.0)
+
+
+def test_morans_I_within_binomial_uses_binomial_residuals():
+    """Three members on a path: Moran's I depends on the residuals themselves."""
+    pop = np.array([40.0, 50.0, 60.0, 70.0, 30.0])
+    obs = np.array([9, 4, 12, 6, 2])
+    row_ptr = [0, 1, 3, 5, 7, 8]
+    col_idx = [1, 0, 2, 1, 3, 2, 4, 3]
+    membership = [1, 1, 1, 0, 0]
+    got = morans_I_within(obs, pop, row_ptr, col_idx, membership, model="BINOMIAL")
+    # Independent calculation: pooled rate, binomial residuals (o - n p)/sqrt(n p (1 - p)),
+    # and the member path 0-1-2 counted in both directions (W = 4).
+    p_hat = obs.sum() / pop.sum()
+    r = (obs[:3] - pop[:3] * p_hat) / np.sqrt(pop[:3] * p_hat * (1.0 - p_hat))
+    d = r - r.mean()
+    cross = 2.0 * (d[0] * d[1] + d[1] * d[2])
+    assert got == pytest.approx((3 / 4.0) * cross / np.sum(d**2))
+    assert -1.0 < got < 1.0  # not the data-independent two-member value
 
 
 def test_cv_glm_gain_binomial_smoke():

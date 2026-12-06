@@ -222,7 +222,13 @@ def test_package_type_checks_apart_from_missing_third_party_stubs() -> None:
         text=True,
         timeout=900,
     )
+    # Exit status 0 is clean and 1 means "errors reported"; anything else (2 for a
+    # usage or crash error) means mypy did not check the package at all, which the
+    # error filter below would otherwise read as a pass (IA-35, R30).
+    assert proc.returncode in (0, 1), proc.stderr or proc.stdout
+    assert "Traceback" not in proc.stderr and "INTERNAL ERROR" not in proc.stderr, proc.stderr
     errors = [line for line in proc.stdout.splitlines() if ": error:" in line]
+    assert (proc.returncode == 1) == bool(errors), proc.stdout
     # A missing stub (import-untyped) or an absent optional third-party module such as numba
     # or geopandas (import-not-found) depends on the environment, not on the code; every error
     # class mypy raises about the package's own code is something else and fails the test.

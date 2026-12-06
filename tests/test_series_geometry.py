@@ -36,3 +36,6 @@ def test_scan_series_geometry_smoke():
     )
     assert isinstance(res, dict)
     assert "per_time" in res and len(res["per_time"]) == T
+    # The planted centre (1-based 5) is found in both slices (IA-35, tests B F17).
+    assert [pt["area"] for pt in res["per_time"]] == [[5], [5]]
+    assert res["per_time"][0]["stats"] == res["per_time"][1]["stats"] > 0.0

@@ -99,6 +99,14 @@ class TestB2Transitions:
             np.testing.assert_allclose(
                 normalized, raw / (seqs.shape[1] - 1), atol=1e-12, err_msg=name
             )
+            # The link to flexscanx (IA-35, tests B F16: the test called only
+            # traminex): seqtransn counts each sequence's state changes, which are
+            # the off-diagonal entries of that sequence's flexscanx count matrix.
+            per_row = []
+            for row in seqs:
+                counts = seq_trans(row[None, :], lag=1, normalize=False).to_numpy()
+                per_row.append(counts.sum() - np.trace(counts))
+            np.testing.assert_allclose(raw, per_row, atol=1e-12, err_msg=name)
 
     def test_counts_equal_seqtrate_count_true(self, traminex_mod):
         for name, seqs in FIXTURES.items():

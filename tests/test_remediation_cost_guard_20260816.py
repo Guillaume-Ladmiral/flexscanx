@@ -63,5 +63,7 @@ def test_scan_series_warns_once_for_total_deep_enumeration() -> None:
 
 def test_calibration_warns_for_repeated_deep_enumeration() -> None:
     with pytest.warns(UserWarning, match="estimated exact-enumeration work") as caught:
-        flx.calibrate_llr_threshold(**_line_problem(), n_sims=1, seed=None)
+        # alpha=0.5 gives one replicate a level-alpha threshold, so the only
+        # warning is the cost warning under test (IA-01 adds an unattainable-level one).
+        flx.calibrate_llr_threshold(**_line_problem(), n_sims=1, alpha=0.5, seed=None)
     assert len(caught) == 1

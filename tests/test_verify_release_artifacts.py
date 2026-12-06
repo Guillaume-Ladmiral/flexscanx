@@ -246,3 +246,67 @@ def test_release_gate_scans_every_decodable_sdist_member_for_private_paths(tmp_p
     assert "pkg-0.0.0/blob.bin" not in members  # undecodable members are skipped, not fatal
     with pytest.raises(ValueError, match="deep/nested/notes.txt"):
         mod.validate_public_artifact_text(members)
+
+
+def test_wheel_private_path_check_reads_every_text_member(tmp_path):
+    """IA-34: the wheel check read only METADATA; the sdist check reads every text member."""
+    import zipfile
+
+    mod = _load_module()
+    wheel = tmp_path / "pkg-0.0.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("pkg-0.0.0.dist-info/METADATA", "Name: pkg\n")
+        archive.writestr("pkg/_meta.py", "BUILT_IN = '" + "/home" + "/someone/src'\n")
+        archive.writestr("pkg/_core.so", bytes([0x7F, 0x45, 0x4C, 0x46, 0xFF, 0xFE, 0x00]))
+    members = mod.read_wheel_text_members(wheel)
+    assert "pkg/_meta.py" in members
+    assert "pkg/_core.so" not in members  # undecodable binary members are skipped
+    with pytest.raises(ValueError, match="pkg/_meta.py"):
+        mod.validate_public_artifact_text(members)
+
+
+@pytest.mark.parametrize(
+    "tag,value,valid",
+    [
+        ("RPATH", "$ORIGIN", True),
+        ("RUNPATH", "$ORIGIN/../flexscanx.libs", True),
+        ("RUNPATH", "/opt/builder/lib", False),
+        ("RPATH", "$ORIGIN:/opt/builder/lib", False),
+        ("RPATH", "$ORIGIN:", False),
+    ],
+)
+def test_elf_loader_directories_must_be_relocatable(monkeypatch, tmp_path, tag, value, valid):
+    mod = _load_module()
+    output = f"0x000000000000001d ({tag}) Library path: [{value}]"
+    monkeypatch.setattr(mod.subprocess, "check_output", lambda *args, **kwargs: output)
+    if valid:
+        mod.validate_elf_loader_paths(tmp_path / "extension.so")
+    else:
+        with pytest.raises(ValueError, match="non-relocatable ELF loader path"):
+            mod.validate_elf_loader_paths(tmp_path / "extension.so")
+
+
+@pytest.mark.parametrize(
+    "extra,changed,match",
+    [("src/flexscanx/unreviewed.py", False, "unexpected"), (None, True, "bytes differ")],
+)
+def test_sdist_verifier_checks_declared_members_and_bytes(tmp_path, extra, changed, match):
+    import io
+    import tarfile
+
+    mod = _load_module()
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.scikit-build.sdist]\ninclusion-mode = "explicit"\ninclude = ["/README.md"]\n'
+    )
+    (tmp_path / "README.md").write_text("public")
+    archive = tmp_path / "candidate.tar.gz"
+    with tarfile.open(archive, mode="w:gz") as tar:
+        payloads = {"README.md": b"differs" if changed else b"public", "PKG-INFO": b"metadata"}
+        if extra:
+            payloads[extra] = b"private"
+        for name, data in payloads.items():
+            info = tarfile.TarInfo(f"candidate/{name}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(ValueError, match=match):
+        mod.verify_sdist_payload(archive, tmp_path, "candidate")

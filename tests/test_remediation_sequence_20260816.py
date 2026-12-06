@@ -49,12 +49,16 @@ def test_seq_iplot_validates_before_loading_optional_plot_dependency(monkeypatch
         seq_iplot(np.array([[0, 1], [1, 0]]), max_display=0)
 
 
-def test_seq_freq_uses_joined_label_order_at_tied_prefix_cutoff() -> None:
+def test_seq_freq_orders_tied_patterns_label_by_label_at_cutoff() -> None:
+    # traminex compares tied patterns label by label ("1|2" < "10|1" < "2|0" at the
+    # pinned commit; strict parity in test_traminex_parity_b4_freq.py).  The old
+    # expectation (10, 1) came from comparing the joined string, where "|" sorts
+    # after the digits (IA-40).
     sequences = np.array([[1, 2], [10, 1], [2, 0]], dtype=int)
 
     result = seq_freq(sequences, top_n=1, normalize=False)
 
-    assert result.loc[0, "sequence"] == (10, 1)
+    assert result.loc[0, "sequence"] == (1, 2)
 
 
 def test_missing_state_parity_contract_names_explicit_oracle_flag() -> None:

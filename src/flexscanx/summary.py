@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from ._utils import extract_rr as _extract_rr
 from .types import BothResultDict, ScanResultDict, SeriesResultBase
-
-if TYPE_CHECKING:
-    pass
 
 __all__ = [
     "flatten_clusters",
@@ -303,10 +300,15 @@ def summarize_result(result: ScanResultDict | BothResultDict | SeriesResultBase)
     -------
     pd.DataFrame
         Columns: Rank, Type, NumArea, MaxDist, Case, Expected, RR, Stats, P, Sig.
+        For a ``scan_series`` result the index is a MultiIndex ``[time, cluster]``:
+        ``time`` holds the series' time labels (slice positions when it has none)
+        and ``cluster`` holds 0-based row positions within each slice, whereas
+        ``Rank`` is 1-based.
 
     Notes
     -----
-    - Adds a 'Sig' column with significance stars (\\*\\*\\* < 0.001, \\*\\* < 0.01, \\* < 0.05).
+    - Adds a 'Sig' column with significance stars (\\*\\*\\* p <= 0.001, \\*\\* p <= 0.01,
+      \\* p <= 0.05), the same ``p <= alpha`` rule as ``filter_significant_clusters``.
     - Ranks clusters by descending Stats with P ascending as a tiebreaker
       (per JSS summary tables), reassigning Rank = 1..n accordingly. This matches
       rflexscan's printed summary order.
@@ -387,11 +389,13 @@ def summarize_result(result: ScanResultDict | BothResultDict | SeriesResultBase)
             try:
                 if pd.isna(p):
                     return ""
-                if p < 0.001:
+                # p <= level, the Monte Carlo rule that filter_significant_clusters
+                # and the plotting filters apply.
+                if p <= 0.001:
                     return "***"
-                if p < 0.01:
+                if p <= 0.01:
                     return "**"
-                if p < 0.05:
+                if p <= 0.05:
                     return "*"
                 return ""
             except Exception:

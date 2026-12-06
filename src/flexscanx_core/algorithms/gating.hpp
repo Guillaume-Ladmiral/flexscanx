@@ -12,8 +12,14 @@
 namespace flexscanx_core {
 
 // Restricted gating provider: builds/returns per-node middle p vectors.
-// For Poisson, p-values use mean = expected[i].
+// For Poisson, p-values use the area's null mean: expected[i] * nG / mG when
+// st.gate_relative_to_total (MULTINOMIAL null), expected[i] otherwise (POISSON null).
 // For Binomial, requires PvContext with pTot = nG/mG.
+
+// Scale applied to expected[i] to obtain the Poisson gate mean.
+inline long double poisson_gate_scale(double nG, double mG, const ScanSettings &st) {
+  return (st.gate_relative_to_total && mG > 0.0) ? (static_cast<long double>(nG) / mG) : 1.0;
+}
 
 template <class Traits, class Tail> struct GatingProvider {
   // Base template: fires a compile-time error if instantiated without a specialization.
@@ -35,9 +41,9 @@ template <class Traits, class Tail> struct GatingProvider {
 
 template <class Tail> struct GatingProvider<PoissonTraits, Tail> {
   static inline const std::vector<double> &
-  get(int N, const std::vector<int> &observed, const std::vector<double> &expected, double /*nG*/,
-      double /*mG*/, const ScanSettings & /*st*/, const GatingCache *cache,
-      std::vector<double> &scratch, const void * = nullptr) {
+  get(int N, const std::vector<int> &observed, const std::vector<double> &expected, double nG,
+      double mG, const ScanSettings &st, const GatingCache *cache, std::vector<double> &scratch,
+      const void * = nullptr) {
     if constexpr (std::is_same_v<Tail, HotTag>) {
       if (cache && !cache->pv_hot.empty() && (int)cache->pv_hot.size() == N)
         return cache->pv_hot;
@@ -45,12 +51,13 @@ template <class Tail> struct GatingProvider<PoissonTraits, Tail> {
       if (cache && !cache->pv_cold.empty() && (int)cache->pv_cold.size() == N)
         return cache->pv_cold;
     }
+    const long double scale = poisson_gate_scale(nG, mG, st);
     scratch.resize(N);
     for (int i = 0; i < N; ++i) {
       if constexpr (std::is_same_v<Tail, HotTag>) {
-        scratch[i] = PoissonTraits::pv_upper(observed[i], expected[i]);
+        scratch[i] = PoissonTraits::pv_upper(observed[i], expected[i] * scale);
       } else {
-        scratch[i] = PoissonTraits::pv_lower(observed[i], expected[i]);
+        scratch[i] = PoissonTraits::pv_lower(observed[i], expected[i] * scale);
       }
     }
     return scratch;

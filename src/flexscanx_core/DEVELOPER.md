@@ -22,8 +22,8 @@ This document explains the policy-based architecture used by the C++ core and ho
   llr_with_baseline<Tail> receives it to skip the log() recomputation in tight loops.
 - algorithms/
   - universe.hpp: build_universe() (flexible) and build_knn_order() (circular).
-    Both recompute distances at full double precision when a finite radius is active,
-    to avoid float/double boundary inconsistencies from stored knn_dist (float32).
+    Both compare extended-precision Euclidean distances to the radius in the original units.
+    DescribeUniverse computes the distances and their squares for diagnostic output.
   - gating.hpp: GatingProvider<Traits, Tail>::get() builds/reuses per-node middle p vectors (Restricted only)
   - bounds.hpp: greedy_upper_bound<Traits, Tail>(..., double baseline) and
     select_best_candidate<Traits, Tail, CacheLLR>(..., double baseline) — both receive
@@ -50,7 +50,7 @@ This document explains the policy-based architecture used by the C++ core and ho
 
 5. Bounds and candidate ordering (Flexible)
 - greedy_upper_bound provides optional optimistic pruning per-frame and at center
-  level. **2026-06 audit: it is NOT a valid upper bound** (early stop on no
+  level. **It is NOT a valid upper bound** (early stop on no
   single-step improvement; the frame-level candidate set omits deeper-reachable
   nodes), so both prunes are OFF by default (`enable_frame_ub_prune`,
   `enable_center_ub_gating` in ScanSettings) and documented as opt-in heuristics
@@ -67,7 +67,7 @@ This document explains the policy-based architecture used by the C++ core and ho
   allocations amortise to O(1) clear() calls after warmup.
 - Child frontier entries are always reset to NEG_INF (not copied from parent) to ensure the
   LLR candidate cache reflects the current cluster state (nZ, mZ) rather than the parent’s.
-- **Complete enumeration with cyclic revisitation (2026-07 audit):** a child frame
+- **Complete enumeration with cyclic revisitation:** a child frame
   inherits only the parent's NOT-yet-tried candidates (positions >= next_i) plus
   the chosen node's new neighbours. This de-duplicates acyclic insertion orders,
   but the forbid is not persistent across backtracking: connected subsets whose
@@ -86,7 +86,7 @@ This document explains the policy-based architecture used by the C++ core and ho
 - Best-cluster updates are deterministic under exact LLR ties: tie_break_prefers()
   (scanner_flexible_common.hpp) imposes a strict total order (smaller cluster, then
   lexicographically smaller sorted area), so parallel results equal the sequential scan
-  bit-for-bit regardless of thread timing (2026-06 audit, CC-2).
+  bit-for-bit regardless of thread timing.
 
 8. Settings and logging
 - ScanSettings is defined in scanner_flexible_common.hpp and is shared across scanners.
@@ -100,7 +100,7 @@ This document explains the policy-based architecture used by the C++ core and ho
   - The C++ unit suite: configure with -DFLEXSCANX_BUILD_PYEXT=OFF
     -DFLEXSCANX_BUILD_CPP_TESTS=ON, build target flexscanx_core_tests, run the
     binary (CI does this on the base/3.12 matrix cells)
-  - The audit regression suite tests/test_audit_v001c.py (brute-force
+  - tests/test_audit_v001c.py (brute-force
     optimality, parallel tie determinism, large-n binomial gating)
 
 10. Performance tips

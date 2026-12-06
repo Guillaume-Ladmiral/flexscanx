@@ -389,9 +389,14 @@ def test_describe_universe_reports_the_effective_universe() -> None:
         assert info["flexible"] == sorted(info["flexible"])
         assert set(info["circular_order"]) == set(info["flexible"])
         assert info["circular_order"][0] == centre
+    unmasked = core.DescribeUniverse(handle, 0)
     masked = core.DescribeUniverse(handle, 0, excluded=[1, 2])
-    assert 1 not in masked["flexible"] and 2 not in masked["flexible"]
-    assert len(masked["flexible"]) == 4  # refill replaces the excluded neighbours
+    # IA-03 (owner decision A): an exclusion never admits a farther area, and a
+    # circular window stops before the first excluded area (no circle with a gap).
+    assert masked["flexible"] == sorted(set(unmasked["flexible"]) - {1, 2})
+    order = unmasked["circular_order"]
+    stop = next((i for i, v in enumerate(order) if v in (1, 2)), len(order))
+    assert masked["circular_order"] == order[:stop]
     with pytest.raises(ValueError):
         core.DescribeUniverse(handle, 99)
 

@@ -273,10 +273,13 @@ _SEC_SECONDARY_RANK_TWO_SIDED = 628
 _SEC_SECONDARY_PVAL_TWO_SIDED = 628 / (_SIMCOUNT + 1)  # 0.628
 _SEC_SECONDARY_RANK_ONE_SIDED = 453
 _SEC_SECONDARY_PVAL_ONE_SIDED = 453 / (_SIMCOUNT + 1)  # 0.453
-# secondary_null="conditional" retained-direction value (non-overlapping windows only,
-# anti-conservative vs the full-region one-sided 0.453); the BOTH primary IGNORES this.
-_SEC_SECONDARY_RANK_COND_ONE_SIDED = 398
-_SEC_SECONDARY_PVAL_COND_ONE_SIDED = 398 / (_SIMCOUNT + 1)  # 0.398
+# secondary_null="conditional" retained-direction value (windows of the primary's
+# family that avoid the detected areas; never above the full-region one-sided 0.453 on
+# the same replicates); the BOTH primary IGNORES this.  Re-captured on 2026-11-23 after
+# IA-03 (owner decision A) removed refill from secondary searches: the conditional
+# family shrank, so its maxima and this rank fell from 398 (0.398) to 390.
+_SEC_SECONDARY_RANK_COND_ONE_SIDED = 390
+_SEC_SECONDARY_PVAL_COND_ONE_SIDED = 390 / (_SIMCOUNT + 1)  # 0.390
 
 
 def _sec_common(**override: Any) -> dict[str, Any]:
@@ -380,7 +383,8 @@ class TestMC3SecondaryNullOverride:
         assert rf["pval"] == pytest.approx(_SEC_SECONDARY_PVAL_ONE_SIDED)
         assert rc["rank"] == _SEC_SECONDARY_RANK_COND_ONE_SIDED
         assert rc["pval"] == pytest.approx(_SEC_SECONDARY_PVAL_COND_ONE_SIDED)
-        # conditional (non-overlapping windows only) is anti-conservative vs full.
+        # Nested families on identical replicates: conditional <= full always (IA-03);
+        # the strict gap is a property of this dataset.
         assert rc["pval"] < rf["pval"]
 
 
@@ -437,25 +441,14 @@ class TestMC3BothEarlyStopping:
     """BOTH may stop only on its aligned two-sided Monte Carlo evidence."""
 
     @staticmethod
-    def _assert_combined_decision_resolved(result: dict[str, Any], simcount: int) -> None:
-        primary = result["primary"]
-        rank = int(primary["rank"])
-        pval = float(primary["pval"])
-        # Dwass arithmetic exposes the effective combined-null length:
-        # p = rank / (B_used + 1), with rank = 1 + #{null >= observed}.
-        n_dwass = int(round(rank / pval))
-        assert pval == pytest.approx(rank / n_dwass)
-        if n_dwass == simcount + 1:
-            return
-
-        # The Wilson decision interval used for early stopping must be based on
-        # this combined two-sided Dwass estimate, not either one-sided subscan.
-        z = 1.959963984540054
-        z2 = z * z
-        denom = 1.0 + z2 / n_dwass
-        centre = (pval + z2 / (2.0 * n_dwass)) / denom
-        half = z * np.sqrt(pval * (1.0 - pval) / n_dwass + z2 / (4.0 * n_dwass**2)) / denom
-        assert not (centre - half <= 0.05 <= centre + half)
+    def _assert_full_budget(result: dict[str, Any], simcount: int) -> None:
+        # BOTH keeps the full requested budget so the HOT and COLD replicate
+        # maxima stay aligned (documented at scan(mc_early_stop=...)): every
+        # p-value is rank / (simcount + 1).  (This helper used to derive the
+        # denominator from the values it checked, which could not fail, and
+        # then returned early whenever no early stop occurred; IA-35, FX-25.)
+        for part in (result["primary"], result["hot"], result["cold"]):
+            assert float(part["pval"]) == pytest.approx(int(part["rank"]) / (simcount + 1))
 
     @pytest.mark.parametrize("series", [False, True])
     def test_both_early_stop_uses_combined_two_sided_criterion(self, series: bool) -> None:
@@ -480,14 +473,23 @@ class TestMC3BothEarlyStopping:
             mc_alpha=0.05,
             n_jobs_centers=1,
         )
+        # The data do trigger a one-sided early stop, so the BOTH check below
+        # is not vacuous: a HOT scan alone stops before the budget is spent.
+        one_sided = flx.scan(**{**kwargs, "clustertype": "HOT"})
+        assert int(one_sided["rank"]) / float(one_sided["pval"]) < _SIMCOUNT + 1 - 0.5
         if series:
             kwargs["observed"] = observed[None, :]
             kwargs["expected"] = expected[None, :]
-            result = flx.scan_series(**kwargs)["per_time"][0]
+            out = flx.scan_series(**kwargs)
+            result = out["per_time"][0]
+            settings = out["scan_settings"]
         else:
             result = flx.scan(**kwargs)
+            settings = result["scan_settings"]
 
-        self._assert_combined_decision_resolved(result, _SIMCOUNT)
+        assert settings["mc_early_stop_requested"] is True
+        assert settings["mc_early_stop"] is False
+        self._assert_full_budget(result, _SIMCOUNT)
 
 
 class TestMC3Helpers:

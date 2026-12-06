@@ -5,6 +5,8 @@ from typing import Iterable
 
 import numpy as np
 
+from ._utils import warn_at_caller
+
 __all__ = [
     "csr_from_pysal",
     "csr_from_dense",
@@ -20,7 +22,17 @@ def csr_from_pysal(W) -> tuple[list[int], list[int]]:
     """Build CSR (row_ptr, col_idx) from a libpysal.weights.W.
 
     Ensures symmetry (undirected) and no self loops. The node order follows W.id_order.
+    Only the neighbour structure is kept: the scan graph is unweighted, so the
+    weights of *W* are discarded, with a ``UserWarning`` when any of them is not 1.
     """
+    weights = getattr(W, "weights", None)
+    if isinstance(weights, dict) and any(
+        float(value) != 1.0 for values in weights.values() for value in values
+    ):
+        warn_at_caller(
+            "csr_from_pysal discards the weights of W: the scan graph keeps only which "
+            "areas are neighbours, not how strongly they are linked"
+        )
     id_order = list(W.id_order)
     idx_of: dict = {id_: i for i, id_ in enumerate(id_order)}
     N = len(id_order)
@@ -62,7 +74,7 @@ def csr_from_dense(adj_mat: Iterable[Iterable[int]]) -> tuple[list[int], list[in
     booleans, or the floats ``0.0``/``1.0``).  Weights, negative values, ``NaN``,
     strings and other objects are rejected with the offending ``(row, column)``
     positions, because the scan core treats adjacency as a pure relation and a
-    weight it would silently discard is almost always a caller error (U-5).
+    weight it would silently discard is almost always a caller error.
     Diagonal entries must also be 0 or 1 but never become edges.
 
     Raises
@@ -176,6 +188,7 @@ def csr_knn_from_coords(
         initial_idxs,
         radius_query,
         exact_distances,
+        search_radius,
     ) -> tuple[list[int], list[int]]:
         initial_dists = _np.asarray(initial_dists).reshape(N, -1)
         initial_idxs = _np.asarray(initial_idxs).reshape(N, -1)
@@ -192,15 +205,15 @@ def csr_knn_from_coords(
                 continue
 
             boundary = initial[min(k, len(initial)) - 1][0]
-            query_radius = min(boundary, rad)
+            query_radius = min(boundary, search_radius)
             tolerance = max(1.0, abs(query_radius)) * 1e-12
             candidates = [int(value) for value in radius_query(src, query_radius + tolerance)]
             distances = exact_distances(src, candidates)
             ordered = sorted(
                 (
-                    (float(distance), dst)
+                    (distance, dst)
                     for distance, dst in zip(distances, candidates)
-                    if (include_self or dst != src) and float(distance) <= rad
+                    if (include_self or dst != src) and distance <= rad
                 ),
                 key=lambda item: (item[0], item[1]),
             )
@@ -253,30 +266,39 @@ def csr_knn_from_coords(
             a = sin_lat * sin_lat + _np.cos(lat1) * _np.cos(lat2) * sin_lon * sin_lon
             return 2.0 * _np.arcsin(_np.sqrt(_np.clip(a, 0.0, 1.0)))
 
-        return _select_rows(dists, idxs, _query_radius_haversine, _haversine_distances)
+        return _select_rows(dists, idxs, _query_radius_haversine, _haversine_distances, rad)
+
+    # Both tree implementations can square coordinate differences internally.
+    # Index in power-of-two units, then rank/filter candidates in original units.
+    # Radius expansion above also recovers ties collapsed by the tree's float64
+    # index when the data mix widely separated scales.
+    original = X.astype(_np.longdouble)
+    # A common offset on either axis contributes nothing to any distance.
+    # Subtract it in extended precision before choosing units for the float64 index.
+    offsets = original - original.min(axis=0)
+    exponent = int(_np.frexp(offsets.max())[1])
+    with _np.errstate(under="ignore", over="ignore"):
+        tree_coords = _np.ldexp(offsets, -exponent).astype(_np.float64)
+        search_radius = float(_np.ldexp(_np.float64(rad), -exponent))
+
+    def _euclidean_distances(src: int, candidates: list[int]):
+        delta = original[candidates] - original[src]
+        return _np.hypot(delta[:, 0], delta[:, 1])
 
     # Euclidean path via KDTree or BallTree
     if b in ("auto", "kdtree"):
         try:
             from scipy.spatial import cKDTree as _KDTree  # type: ignore
 
-            tree = _KDTree(X)
+            tree = _KDTree(tree_coords)
             qk = min(k + (0 if include_self else 1), N)
-            dists, idxs = tree.query(X, k=qk)
+            dists, idxs = tree.query(tree_coords, k=qk)
 
             def _query_radius_kdtree(src: int, threshold: float):
-                return tree.query_ball_point(X[src], r=threshold)
-
-            def _euclidean_distances_kdtree(src: int, candidates: list[int]):
-                if not candidates:
-                    return _np.empty(0, dtype=float)
-                return _np.linalg.norm(X[candidates] - X[src], axis=1)
+                return tree.query_ball_point(tree_coords[src], r=threshold)
 
             return _select_rows(
-                dists,
-                idxs,
-                _query_radius_kdtree,
-                _euclidean_distances_kdtree,
+                dists, idxs, _query_radius_kdtree, _euclidean_distances, search_radius
             )
         except ImportError:
             if b == "kdtree":
@@ -296,24 +318,14 @@ def csr_knn_from_coords(
             "BallTree. SciPy is a declared runtime dependency (`pip install scipy`); "
             "scikit-learn is the optional `flexscanx[knn]` extra."
         ) from e
-    tree = BallTree(X, leaf_size=40, metric="euclidean")
+    tree = BallTree(tree_coords, leaf_size=40, metric="euclidean")
     qk = min(k + (0 if include_self else 1), N)
-    dists, idxs = tree.query(X, k=qk)
+    dists, idxs = tree.query(tree_coords, k=qk)
 
     def _query_radius_balltree(src: int, threshold: float):
-        return tree.query_radius(X[src : src + 1], r=threshold)[0]
+        return tree.query_radius(tree_coords[src : src + 1], r=threshold)[0]
 
-    def _euclidean_distances_balltree(src: int, candidates: list[int]):
-        if not candidates:
-            return _np.empty(0, dtype=float)
-        return _np.linalg.norm(X[candidates] - X[src], axis=1)
-
-    return _select_rows(
-        dists,
-        idxs,
-        _query_radius_balltree,
-        _euclidean_distances_balltree,
-    )
+    return _select_rows(dists, idxs, _query_radius_balltree, _euclidean_distances, search_radius)
 
 
 # Convenience wrappers for contiguity builders
@@ -386,7 +398,7 @@ def csr_from_geodataframe_contiguity(
     documented predicates wherever polygons are not vertex-congruent (a vertex
     of one polygon lying inside an edge of another).  The graph, and therefore
     the reported cluster and p-value, then depended on whether an optional
-    dependency was installed (FXA-164).  Requires shapely >= 2.0.
+    dependency was installed.  Requires shapely >= 2.0.
     The output order follows gdf row order.
     """
     try:

@@ -48,11 +48,10 @@ scan_flexible_core(const Precompute &pre, const std::vector<int> &observed,
                    const std::vector<char> *excluded, const std::vector<int> *center_order,
                    const GatingCache *gating) {
   const int N = pre.N;
-  double nG = 0.0, mG = 0.0;
-  for (int i = 0; i < N; ++i) {
-    nG += observed[i];
-    mG += denom[i];
-  }
+  using Exposure = std::conditional_t<std::is_same_v<Traits, PoissonTraits>, long double, double>;
+  const double nG = std::accumulate(observed.begin(), observed.end(), 0.0);
+  const auto total = scan_exposure_total<Traits>(denom);
+  const Exposure mG = static_cast<Exposure>(total);
   // Precompute once: the baseline term (nG*log(nG/mG) for Poisson; analogous for Binomial)
   // is constant for the entire scan and would otherwise be recomputed at every DFS node.
   const double baseline = Traits::compute_baseline(nG, mG);
@@ -106,23 +105,9 @@ scan_flexible_core(const Precompute &pre, const std::vector<int> &observed,
     if (excluded && (*excluded)[c])
       return;
     if constexpr (std::is_same_v<StatTag, RestrictedTag>) {
-      double pv = 1.0;
-      if (pv_ptr && c < (int)pv_ptr->size()) {
-        pv = (*pv_ptr)[c];
-      } else {
-        if constexpr (std::is_same_v<Traits, PoissonTraits>) {
-          if constexpr (std::is_same_v<Tail, HotTag>)
-            pv = PoissonTraits::pv_upper(observed[c], denom[c]);
-          else
-            pv = PoissonTraits::pv_lower(observed[c], denom[c]);
-        } else {
-          typename BinomialTraits::PvContext bctx{(mG > 0.0) ? (nG / mG) : 0.0};
-          if constexpr (std::is_same_v<Tail, HotTag>)
-            pv = BinomialTraits::pv_upper(observed[c], (int)std::llround(denom[c]), bctx);
-          else
-            pv = BinomialTraits::pv_lower(observed[c], (int)std::llround(denom[c]), bctx);
-        }
-      }
+      // GatingProvider always returns a vector of size N for RESTRICTED scans, so
+      // the gate value is read from it.
+      const double pv = (*pv_ptr)[c];
       if (!(pv < st.ralpha)) {
         dbg.centers_skipped.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -173,7 +158,8 @@ scan_flexible_core(const Precompute &pre, const std::vector<int> &observed,
     // Evaluate single-node cluster
     {
       double nZ = observed[c], mZ = denom[c];
-      double stats = Traits::template llr_with_baseline<Tail>(nZ, mZ, nG, mG, baseline);
+      double stats = window_score<Traits, Tail>(nZ, mZ, nG, total, baseline, denom, cluster.begin(),
+                                                cluster.end());
       std::lock_guard<std::mutex> lk(best_mtx);
       if (stats > best.stats ||
           (stats == best.stats && stats > 0.0 && tie_break_prefers(cluster, best.area))) {
@@ -191,12 +177,10 @@ scan_flexible_core(const Precompute &pre, const std::vector<int> &observed,
     if (st.enable_center_ub_gating && st.clustersize > 1) {
       int remaining_slots = st.clustersize - (int)cluster.size();
       std::vector<int> cand;
-      const std::vector<int> &knn_source = (pre.refill_enabled && !pre.knn_idx_refill.empty())
-                                               ? pre.knn_idx_refill[c]
-                                               : pre.knn_idx[c];
+      // The universe is a subset of knn_idx[c]; filtering through in_universe
+      // keeps the bound's candidates equal to the effective, exclusion-aware universe.
+      const std::vector<int> &knn_source = pre.knn_idx[c];
       cand.reserve(knn_source.size());
-      // Keep center-level UB aligned with the effective KNN universe, including refill entries
-      // admitted after exclusions. Filtering through in_universe preserves the exact K-limited set.
       for (int idx : knn_source) {
         if (in_universe[idx] && !used[idx] && idx != c)
           cand.push_back(idx);
@@ -210,6 +194,9 @@ scan_flexible_core(const Precompute &pre, const std::vector<int> &observed,
         // hold the tie-break-preferred cluster and must not be pruned.
         if (ub0 < bs) {
           dbg.center_ub_prunes.fetch_add(1, std::memory_order_relaxed);
+          // Return the root frontier to the pool on this path too, so the pool
+          // keeps balanced ownership.
+          frontier_pool.push_back(std::move(frontier));
           return;
         }
       }
@@ -218,7 +205,8 @@ scan_flexible_core(const Precompute &pre, const std::vector<int> &observed,
     struct Frame {
       int next_i;
       std::vector<std::pair<int, double>> frontier_snapshot;
-      double nZ, mZ;
+      double nZ;
+      Exposure mZ;
     };
     std::vector<Frame> stack;
     stack.push_back(Frame{0, std::move(frontier), (double)observed[c], (double)denom[c]});
@@ -227,7 +215,8 @@ scan_flexible_core(const Precompute &pre, const std::vector<int> &observed,
       auto &fr = stack.back();
       if ((int)cluster.size() >= st.clustersize || fr.next_i >= (int)fr.frontier_snapshot.size()) {
         // Every frame acquired its frontier from the same pool, including the
-        // root frame, so returning it here preserves balanced ownership.
+        // root frame, so returning it here preserves balanced ownership (the
+        // centre-bound prune above returns the root frontier before any frame).
         frontier_pool.push_back(std::move(fr.frontier_snapshot));
         if ((int)cluster.size() <= 1) {
           stack.pop_back();
@@ -275,24 +264,7 @@ scan_flexible_core(const Precompute &pre, const std::vector<int> &observed,
       if (!in_universe[r])
         continue;
       if constexpr (std::is_same_v<StatTag, RestrictedTag>) {
-        double pv = 1.0;
-        if (pv_ptr && r < (int)pv_ptr->size()) {
-          pv = (*pv_ptr)[r];
-        } else {
-          if constexpr (std::is_same_v<Traits, PoissonTraits>) {
-            if constexpr (std::is_same_v<Tail, HotTag>)
-              pv = PoissonTraits::pv_upper(observed[r], denom[r]);
-            else
-              pv = PoissonTraits::pv_lower(observed[r], denom[r]);
-          } else {
-            typename BinomialTraits::PvContext bctx{(mG > 0.0) ? (nG / mG) : 0.0};
-            if constexpr (std::is_same_v<Tail, HotTag>)
-              pv = BinomialTraits::pv_upper(observed[r], (int)std::llround(denom[r]), bctx);
-            else
-              pv = BinomialTraits::pv_lower(observed[r], (int)std::llround(denom[r]), bctx);
-          }
-        }
-        if (!(pv < st.ralpha))
+        if (!((*pv_ptr)[r] < st.ralpha))
           continue; // node gating (skip)
       }
 
@@ -306,7 +278,7 @@ scan_flexible_core(const Precompute &pre, const std::vector<int> &observed,
       // NEG_INF — the parent's cached LLRs were computed at the old (nZ, mZ)
       // state and are stale after adding node r.
       //
-      // Enumeration semantics (audit ENUM-2 / "F-7b"): the child inherits only
+      // Enumeration semantics: the child inherits only
       // the parent's NOT-YET-TRIED candidates (positions >= fr.next_i; r sits at
       // fr.next_i - 1 after the increment). This forbids an earlier-tried sibling
       // from the *immediate* child, de-duplicating acyclic (chain) insertion
@@ -352,8 +324,10 @@ scan_flexible_core(const Precompute &pre, const std::vector<int> &observed,
         }
       }
 
-      double nZp = fr.nZ + observed[r], mZp = fr.mZ + denom[r];
-      double stats = Traits::template llr_with_baseline<Tail>(nZp, mZp, nG, mG, baseline);
+      double nZp = fr.nZ + observed[r];
+      Exposure mZp = fr.mZ + denom[r];
+      double stats = window_score<Traits, Tail>(nZp, mZp, nG, total, baseline, denom,
+                                                cluster.begin(), cluster.end());
       // Speculative read admits exact ties (stats == seen, positive only) so the
       // deterministic tie-break below can run; zero-stat evaluations never tie.
       double bs_seen = best_stats_atomic.load(std::memory_order_relaxed);

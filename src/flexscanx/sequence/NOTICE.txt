@@ -16,17 +16,20 @@ functions were inspired by or adapted from the traminex source:
       Behaviour parity is verified by tests/test_traminex_parity_b2_trans.py.
 
   - seq_entropy() in analysis.py
-      Cross-sectional (by_time=True) form is a deliberate in-sync copy of
-      traminex.seqstatd(include_missing=True)'s normalized Entropy row:
-      natural-log Shannon entropy of each time point's state distribution
-      divided by log(K) (K = alphabet size), in [0, 1]. Missing categorical
-      values are counted as an alphabet state wherever they occur; this
-      deliberately differs from seqstatd's include_missing=False default, and
-      the oracle STS must keep every missing value (trailing ones included) as
-      the not-recorded state, i.e. seqdef(..., right=None). Since v0.0.2 this
-      is the default (normalize=True); normalize=False recovers the old
-      unnormalized bits. The longitudinal (by_time=False) overall-diversity
-      form is flexscanx's own statistic with no traminex counterpart.
+      Cross-sectional entropy (by_time=True, normalize=True) divides each
+      position's Shannon entropy by log(K). K counts the distinct states
+      observed anywhere in the matrix, including one state for missing
+      values when present. For K=1 flexscanx defines normalized entropy
+      as zero. The pinned traminex returns NaN from division by log(1).
+      On complete data the reference is traminex.seqstatd(include_missing=False).
+      With missing values it is traminex.seqstatd(include_missing=True) on an
+      STS that keeps all missing values (seqdef(..., right=None)).
+      On complete data include_missing=True adds an unused state to the
+      normalization denominator. For two equally frequent observed states
+      that convention gives log(2)/log(3), while flexscanx gives 1.
+      normalize=False returns entropy in the requested log base. The
+      longitudinal (by_time=False) overall-diversity form is flexscanx's
+      own statistic with no traminex counterpart.
       Behaviour parity, including the missing-value case against both
       include_missing settings, is verified by
       tests/test_traminex_parity_b3_entropy.py.

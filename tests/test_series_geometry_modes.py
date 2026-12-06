@@ -56,3 +56,12 @@ def test_scan_series_geometry_modes_kfixed_and_krefill():
     )
     assert isinstance(res_refill, dict)
     assert "per_time" in res_refill and len(res_refill["per_time"]) == T
+
+    # Each slice finds its planted area (0-based 5 then 6, 1-based 6 then 7), and the
+    # two modes, recorded as requested, give identical results (IA-03) (IA-35, tests
+    # B F17: only the number of slices was checked and the modes never compared).
+    assert res_fixed["scan_settings"]["knn_mode"] == "K_FIXED"
+    assert res_refill["scan_settings"]["knn_mode"] == "K_REFILL"
+    assert [pt["area"] for pt in res_fixed["per_time"]] == [[6], [7]]
+    for fixed_t, refill_t in zip(res_fixed["per_time"], res_refill["per_time"]):
+        assert (fixed_t["area"], fixed_t["stats"]) == (refill_t["area"], refill_t["stats"])

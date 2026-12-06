@@ -1,7 +1,7 @@
 # Traminex sequence-code provenance and license evidence
 
 <!-- BEGIN GENERATED: maintained_last_updated -->
-**Last Updated:** 2026-11-08
+**Last Updated:** 2026-12-07
 <!-- END GENERATED: maintained_last_updated -->
 
 This is the maintained engineering evidence record for the packaged
@@ -31,7 +31,8 @@ commits touching a licence-named file are `84c9f71e` and `b0ebaed7`
 (2025-09-11). `src/flexscanx/sequence/NOTICE.txt` still carries the "Original
 traminex MIT License" text. Nothing below changes; the decision remains the
 maintainer's (evidence:
-`audit/whole_codebase_audit_and_fix_20260907/evidence/47_d8_licensing_facts.out`).
+`git show a1109cf^:audit/whole_codebase_audit_and_fix_20260907/evidence/47_d8_licensing_facts.out`;
+the `audit/` folder was removed from the tree on 2026-10-26 and remains in git history).
 
 Flexscanx commit `b647b78b006e696ab3dd87236e69dc3d534657e7`
 simultaneously added its MIT root license and the packaged sequence modules:

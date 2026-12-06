@@ -148,3 +148,49 @@ class TestB1HammingWeighted:
         raw = seq_dist_hamming(seqs, weights=w, norm=False)
         norm = seq_dist_hamming(seqs, weights=w, norm=True)
         np.testing.assert_allclose(norm, raw / w.sum(), atol=1e-12)
+
+
+# FD-12 (non-licence part): missing cells at the same position compare equal and a
+# missing cell differs from every state, in the weighted and the raw form alike.
+WITH_MISSING = np.array(
+    [
+        [0, np.nan, 1, -1],
+        [0, np.nan, 0, -1],
+        [np.nan, 1, 1, np.nan],
+        [np.nan, np.nan, 1, -1],
+    ],
+    dtype=float,
+)
+
+
+class TestB1HammingMissing:
+    def test_weighted_missing_equals_missing_like_dhd_subm(self, traminex_mod):
+        from traminex.distances import pairwise
+
+        L = WITH_MISSING.shape[1]
+        sts = to_traminex_sts(traminex_mod, WITH_MISSING)
+        K = int(np.max(sts.data)) + 1  # every code, the not-recorded state included
+        w = np.linspace(0.5, 3.0, L)
+        fx = seq_dist_hamming(WITH_MISSING, weights=w, norm=False)
+        dhd = np.asarray(
+            pairwise(sts.data, method="DHD", subm=_weighted_subm(w, K), norm="none"),
+            dtype=float,
+        )
+        np.testing.assert_allclose(fx, dhd, atol=1e-12)
+        # Hand check: rows 0 and 1 share the missing cell at position 1 and differ
+        # only at position 2; rows 0 and 3 differ only at position 0.
+        assert fx[0, 1] == w[2]
+        assert fx[0, 3] == w[0]
+
+    def test_raw_missing_equals_missing_like_unit_dhd(self, traminex_mod):
+        from traminex.distances import pairwise
+
+        L = WITH_MISSING.shape[1]
+        sts = to_traminex_sts(traminex_mod, WITH_MISSING)
+        K = int(np.max(sts.data)) + 1
+        raw = seq_dist_hamming(WITH_MISSING, norm=False)
+        dhd = np.asarray(
+            pairwise(sts.data, method="DHD", subm=_unit_subm(L, K), norm="none"), dtype=float
+        )
+        np.testing.assert_allclose(raw, dhd, atol=1e-12)
+        assert raw[0, 1] == 1.0

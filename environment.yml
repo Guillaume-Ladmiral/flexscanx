@@ -1,5 +1,8 @@
-# Development environment with all optional dependencies pre-installed
-# For production use: pip install flexscanx[geo,jit]
+# Development environment: the runtime dependencies, the packages of every
+# optional extra in pyproject.toml ([geo], [jit], [plot], [knn], [test]) and the
+# build and notebook tools. flexscanx itself is not on PyPI: install it from
+# this checkout (pip install -e .) or from a release package (README.md,
+# "Install a release").
 name: flexscanx
 channels:
   - conda-forge
@@ -20,9 +23,12 @@ dependencies:
   - cmake
   - ninja
   # Test/dev dependencies (audit F-11: the suite cannot run without these;
-  # numba/matplotlib/mapclassify mirror the [jit]/[plot]/[geo] extras)
+  # numba/matplotlib/mapclassify/scikit-learn mirror the [jit]/[plot]/[geo]/[knn]
+  # extras, and pytest/mypy the [test] extra)
   - pytest
+  - mypy
   - numba
   - matplotlib
   - mapclassify
+  - scikit-learn
   - scipy

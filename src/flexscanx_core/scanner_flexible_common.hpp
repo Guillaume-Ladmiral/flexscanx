@@ -7,25 +7,31 @@ namespace flexscanx_core {
 
 struct ScanSettings {
   double ralpha{0.2};
+  // RESTRICTED Poisson gate mean.  True under
+  // the conditional (MULTINOMIAL) null: an area's null mean is
+  // expected[i] * sum(observed) / sum(expected), so only relative expected values
+  // matter, like the LLR and the null itself.  False under the unconditional POISSON
+  // null, whose hypothesis fixes the absolute means expected[i].  The binding sets it
+  // from rantype; the BINOMIAL gate always uses the pooled rate and ignores it.
+  bool gate_relative_to_total{false};
   int clustersize{15};
   int n_jobs_centers{1};
   bool debug_prune{false};
   // Heuristics and scheduling.
-  // Center-level UB gating default OFF (audit 2026-06-11, review of CC-1/CC-2):
-  // it shares greedy_upper_bound's unproven early-stop with the frame prune, so
-  // it may prune a center holding the true maximum-likelihood cluster. Opt-in
+  // Center-level UB gating, default OFF: it shares greedy_upper_bound's unproven early-stop with
+  // the frame prune, so it may prune a center holding the true maximum-likelihood cluster. Opt-in
   // only; results may be suboptimal when enabled.
   bool enable_center_ub_gating{false};
   bool cache_candidate_llr{true};
   // Per-frame optimistic bound pruning inside flexible DFS.
-  // Default OFF (audit 2026-06-11, finding CC-1): greedy_upper_bound is not a
+  // Default OFF: greedy_upper_bound is not a
   // valid upper bound (early stop + frontier-only candidates), so enabling it
   // can discard the true maximum-likelihood cluster. Opt-in only, results may
   // be suboptimal when enabled.
   bool enable_frame_ub_prune{false};
   enum class SchedulerBackend { ATOMIC = 0, WORK_STEAL = 1 };
   SchedulerBackend scheduler_backend{SchedulerBackend::ATOMIC};
-  // Optional cooperative interrupt hook (FXA-188 / D6).  The schedulers call it
+  // Optional cooperative interrupt hook.  The schedulers call it
   // on the calling thread before each center; the binding installs a poller
   // that, on the thread that owns the Python call and at most every 50 ms,
   // reacquires the GIL and runs PyErr_CheckSignals(), throwing when a signal
@@ -42,7 +48,7 @@ struct ClusterSelection {
   double stats{0.0};
 };
 
-// Deterministic tie-break for equal-LLR cluster selections (audit CC-2).
+// Deterministic tie-break for equal-LLR cluster selections.
 // Returns true when `cand_area` should replace `cur_area` given equal stats:
 // prefer the smaller cluster; for equal sizes, the lexicographically smaller
 // sorted area list. This is a strict total order on candidate clusters, so the

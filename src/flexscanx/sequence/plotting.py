@@ -96,7 +96,8 @@ def seq_iplot(
     colors : dict of int -> str, optional
         Custom color mapping for states. Keys are state values, values are
         matplotlib color specifications. Default:
-        {-1: 'blue', 0: 'white', 1: 'red'}
+        {-1: '#4575b4' (blue, COLD), 0: '#f7f7f7' (light grey, none),
+        1: '#d73027' (red, HOT)}
     figsize : tuple of (width, height), default=(12, 8)
         Figure size in inches.
     title : str, default='Cluster Membership Trajectories'
@@ -302,6 +303,11 @@ def seq_dplot(
         raise ValueError(f"sequences must be 2D array, got shape {sequences.shape}")
 
     N, T = sequences.shape
+    # Reject an empty matrix rather than draw an empty figure.
+    if N == 0:
+        raise ValueError("sequences must contain at least one sequence")
+    if T == 0:
+        raise ValueError("sequences must contain at least one time point")
 
     # Default colors
     if colors is None:

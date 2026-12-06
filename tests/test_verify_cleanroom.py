@@ -136,3 +136,43 @@ def test_snapshot_git_index_preserves_ignored_tracked_and_new_untracked_files(tm
     tracked = subprocess.check_output(["git", "ls-files"], cwd=snapshot, text=True).splitlines()
     assert "IGNORED.md" in tracked
     assert "NEW_TEST.py" in tracked
+
+
+def test_copy_snapshot_skips_git_ignored_material_even_with_symbolic_links(tmp_path):
+    """IA-46: a symbolic link inside a git-ignored folder (a pytest ``*current``
+    link in an audit scratch copy) aborted the whole clean-room run, although
+    ignored material never enters the snapshot's commit."""
+    mod = _load_module()
+    source = tmp_path / "source"
+    snapshot = tmp_path / "snapshot"
+    source.mkdir()
+    snapshot.mkdir()
+    subprocess.run(["git", "init"], cwd=source, check=True, capture_output=True)
+    (source / ".gitignore").write_text("scratch/\n", encoding="utf-8")
+    (source / "src").mkdir()
+    (source / "src" / "module.py").write_text("x = 1\n", encoding="utf-8")
+    (source / "scratch" / "pytest-of-user").mkdir(parents=True)
+    (source / "scratch" / "pytest-of-user" / "big.txt").write_text("data\n", encoding="utf-8")
+    os.symlink(tmp_path, source / "scratch" / "pytest-of-user" / "pytest-current")
+    subprocess.run(["git", "add", ".gitignore", "src/module.py"], cwd=source, check=True)
+
+    mod._copy_snapshot(source, snapshot)
+
+    assert (snapshot / "src" / "module.py").is_file()
+    assert (snapshot / ".gitignore").is_file()
+    assert not (snapshot / "scratch").exists()
+
+
+def test_copy_snapshot_still_rejects_a_tracked_symbolic_link(tmp_path):
+    mod = _load_module()
+    source = tmp_path / "source"
+    snapshot = tmp_path / "snapshot"
+    source.mkdir()
+    snapshot.mkdir()
+    subprocess.run(["git", "init"], cwd=source, check=True, capture_output=True)
+    (tmp_path / "outside.txt").write_text("secret", encoding="utf-8")
+    os.symlink(tmp_path / "outside.txt", source / "linked.txt")
+    subprocess.run(["git", "add", "linked.txt"], cwd=source, check=True)
+
+    with pytest.raises(ValueError, match="symbolic links"):
+        mod._copy_snapshot(source, snapshot)

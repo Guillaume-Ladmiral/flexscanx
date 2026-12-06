@@ -15,10 +15,8 @@ def test_mc_progress_callback_invoked():
 
     def cb(status: dict):
         # minimal callback that records progress
-        done = int(status.get("done", 0))
-        simcount = int(status.get("simcount", 0))
-        if done >= 0 and simcount >= 0:
-            seen.append(done)
+        assert int(status["simcount"]) == 50
+        seen.append(int(status["done"]))
 
     res = p.scan(
         coords=x,
@@ -39,9 +37,9 @@ def test_mc_progress_callback_invoked():
         seed=123,
     )
     assert isinstance(res, dict)
-    # We should have seen progress around every 10 sims (5 reports plus the final)
-    assert len(seen) >= 4
-    assert max(seen) <= 50
+    # One report every 10 simulations, the last at completion (IA-35, tests A F10:
+    # an always-true condition and "len(seen) >= 4" checked almost nothing).
+    assert seen == [10, 20, 30, 40, 50]
 
 
 def test_mc_progress_callback_exception_propagates_to_caller():

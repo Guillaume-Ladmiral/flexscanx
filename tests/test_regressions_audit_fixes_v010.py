@@ -78,7 +78,7 @@ def test_both_parallel_matches_sequential():
         expected=expected,
         clustertype="BOTH",
         both_parallel=False,
-        simcount=0,
+        simcount=99,
         seed=1,
     )
     res_par = flx.scan(
@@ -88,13 +88,21 @@ def test_both_parallel_matches_sequential():
         expected=expected,
         clustertype="BOTH",
         both_parallel=True,
-        simcount=0,
+        simcount=99,
         seed=1,
     )
 
     assert sorted(res_seq["hot"]["area"]) == sorted(res_par["hot"]["area"])
     assert sorted(res_seq["cold"]["area"]) == sorted(res_par["cold"]["area"])
     assert res_seq["primary_type"] == res_par["primary_type"]
+    # With Monte Carlo on, the parallel branches must also give the same ranks and
+    # p-values (IA-35, tests B F8: simcount=0 exercised no null at all).
+    for part in ("primary", "hot", "cold"):
+        assert (res_seq[part]["rank"], res_seq[part]["pval"]) == (
+            res_par[part]["rank"],
+            res_par[part]["pval"],
+        )
+    assert res_seq["primary"]["pval"] is not None
 
 
 def test_both_parallel_series_matches_sequential():
@@ -113,7 +121,7 @@ def test_both_parallel_series_matches_sequential():
         expected=expected,
         clustertype="BOTH",
         both_parallel=False,
-        simcount=0,
+        simcount=99,
         seed=2,
     )
     res_par = flx.scan_series(
@@ -123,7 +131,7 @@ def test_both_parallel_series_matches_sequential():
         expected=expected,
         clustertype="BOTH",
         both_parallel=True,
-        simcount=0,
+        simcount=99,
         seed=2,
     )
 
@@ -134,6 +142,11 @@ def test_both_parallel_series_matches_sequential():
         assert sorted(seq_t["cold"]["area"]) == sorted(
             par_t["cold"]["area"]
         ), f"t={t} COLD mismatch"
+        for part in ("primary", "hot", "cold"):
+            assert (seq_t[part]["rank"], seq_t[part]["pval"]) == (
+                par_t[part]["rank"],
+                par_t[part]["pval"],
+            ), f"t={t} {part} Monte Carlo mismatch"
 
 
 # ---------------------------------------------------------------------------
@@ -168,8 +181,9 @@ def test_eb_ratio_smoothing_poisson_returns_finite_rate_ratio():
     rr_none = res_none.get("Rate_Ratio")
     assert rr_eb is not None and np.isfinite(rr_eb), "EB Rate_Ratio must be finite"
     assert rr_none is not None and np.isfinite(rr_none), "NONE Rate_Ratio must be finite"
-    # EB shrinks toward global mean; should be between NONE and 1.0 for a hot cluster
-    assert 1.0 <= rr_eb, "EB-smoothed rate ratio should be >= 1 for a hot cluster"
+    # EB shrinks toward the global mean: strictly between 1 and the unsmoothed
+    # value for a hot cluster (IA-35: only the lower bound was checked).
+    assert 1.0 < rr_eb < rr_none, (rr_eb, rr_none)
 
 
 def test_eb_ratio_smoothing_binomial_returns_finite_risk_ratio():
@@ -215,8 +229,18 @@ def test_calibrate_llr_threshold_binomial_returns_valid_result():
         seed=99,
     )
 
-    assert set(result.keys()) == {"tau", "mu", "sigma", "alpha", "n_sims"}
+    assert set(result.keys()) == {
+        "tau",
+        "mu",
+        "sigma",
+        "alpha",
+        "alpha_attainable",
+        "n_sims",
+        "clustersize_effective",
+        "fitted_common_probability",
+    }
     assert result["n_sims"] == 19
+    assert result["fitted_common_probability"] == pytest.approx(sum(observed) / sum(population))
     assert result["alpha"] == pytest.approx(0.1)
     assert np.isfinite(result["tau"]), "tau must be finite"
     assert np.isfinite(result["mu"]), "mu must be finite"

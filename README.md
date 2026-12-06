@@ -3,7 +3,7 @@
 **Flexible and circular spatial scan statistics with a high-performance C++17 core**
 
 <!-- BEGIN GENERATED: readme_release_metadata -->
-Version 0.3.3 | Release 2026-11-08 | Release v0.3.3 — 2026-11-08; licensing decision D8 open
+Version 0.4.0 | Release 2026-12-07 | Release v0.4.0 — 2026-12-07; licensing decision D8 open
 <!-- END GENERATED: readme_release_metadata -->
 
 `flexscanx` is a Python package for flexible and circular spatial scan statistics with
@@ -33,12 +33,17 @@ time-series workflows, and downstream summary/plotting helpers.
 ### Tested traminex parity revision
 
 The `sequence/` parity suite is tested against traminex commit
-`2cbb3472736d0ccce32a291241983a12b8921122`. This is test provenance only:
+`d391c3e4a149916c0c15bf6601d6f760af6286a8`, the traminex 0.3.0 release. This is test provenance only:
 traminex remains absent from Flexscanx's runtime dependencies and Flexscanx
-continues to install and run standalone. The exact commit matters because
-traminex long changed contracts while keeping version `0.0.8`.
+continues to install and run standalone. The exact commit matters because a
+version label does not identify behaviour: traminex once changed contracts for
+months while its version stayed at `0.0.8`, and the pin can move to a later
+commit without a new traminex release.
 
 Strict parity runs verify the imported traminex checkout before executing B1-B5:
+`tests/traminex_parity_utils.py` runs `git rev-parse HEAD` in the Git checkout
+that holds the imported traminex and fails unless the result equals the pinned
+commit above.
 
 The `[test]` extra deliberately does not declare a traminex distribution. A
 strict parity caller must supply a trusted checkout at the pinned commit; CI
@@ -59,12 +64,12 @@ its packages and a `SHA256SUMS` file. The compiled wheel is built for Linux
 x86-64 and CPython 3.12; pip takes NumPy, pandas and SciPy from PyPI:
 
 ```bash
-python -m pip install https://github.com/Guillaume-Ladmiral/flexscanx/releases/download/v0.3.3/flexscanx-0.3.3-cp312-cp312-linux_x86_64.whl
+python -m pip install https://github.com/Guillaume-Ladmiral/flexscanx/releases/download/v0.4.0/flexscanx-0.4.0-cp312-cp312-linux_x86_64.whl
 python -c "import flexscanx as flx; print('core:', flx.core_version())"
 ```
 
 On another platform or Python version (3.10 or newer), install the source
-package `flexscanx-0.3.3.tar.gz` from the same release instead; pip then compiles
+package `flexscanx-0.4.0.tar.gz` from the same release instead; pip then compiles
 the C++17 core, which needs a C++17 compiler. Optional features come as extras
 (`plot`, `geo`, `jit`, `knn`, `all`); to add one, put its name before the
 address, for example `python -m pip install "flexscanx[plot] @ <wheel address>"`.

@@ -18,7 +18,8 @@ Typical workflow:
     >>> # 2. Extract cluster membership sequences
     >>> sequences, area_ids = extract_sequences(result)
     >>> # sequences shape: (N_areas, T_timepoints)
-    >>> # sequences[i,t] = 1 (HOT), -1 (COLD), or 0 (none)
+    >>> # sequences[i,t] = 1 (HOT), -1 (COLD), or 0 (none); by default only
+    >>> # clusters with Monte Carlo p <= 0.05 are encoded (alpha=None: all detected)
     >>>
     >>> # 3. Compute pairwise trajectory distances
     >>> distances = seq_dist_hamming(sequences, norm=True)

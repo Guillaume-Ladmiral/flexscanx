@@ -143,183 +143,197 @@ def export_cluster_report(
         w = 4.0 * cols if cols > 0 else 8.0
         figsize = (w, h)
     fig = plt.figure(figsize=figsize, constrained_layout=True)
+    # Close the figure on any failure (drawing or saving), not only on success.
+    try:
 
-    if title is None:
-        title = "Clusters Report" if not is_both else "Clusters Report (BOTH)"
-    fig.suptitle(title, fontsize=14)
+        if title is None:
+            title = "Clusters Report" if not is_both else "Clusters Report (BOTH)"
+        fig.suptitle(title, fontsize=14)
 
-    gs = GridSpec(2, 1, figure=fig, height_ratios=[4, 1])
-    maps_gs = gs[0].subgridspec(1, 2) if is_both else gs[0].subgridspec(1, 1)
+        gs = GridSpec(2, 1, figure=fig, height_ratios=[4, 1])
+        maps_gs = gs[0].subgridspec(1, 2) if is_both else gs[0].subgridspec(1, 1)
 
-    def _format_title(idx: int, cl: dict) -> str:
-        ttl = f"Cluster {idx}"
-        if isinstance(cl, dict):
-            rr = _extract_rr(cl)
-            pv = cl.get("pval")
-            st = cl.get("stats")
-            parts: list[str] = []
-            try:
-                if rr is not None:
-                    parts.append(f"RR={float(rr):.2f}")
-            except Exception:
-                pass
-            try:
-                if pv is not None:
-                    parts.append(f"p={float(pv):.3g}")
-            except Exception:
-                pass
-            try:
-                if st is not None:
-                    parts.append(f"stat={float(st):.2f}")
-            except Exception:
-                pass
-            if parts:
-                ttl += " (" + ", ".join(parts) + ")"
-        return ttl
+        def _format_title(idx: int, cl: dict, p_label: str = "p") -> str:
+            ttl = f"Cluster {idx}"
+            if isinstance(cl, dict):
+                rr = _extract_rr(cl)
+                pv = cl.get("pval")
+                st = cl.get("stats")
+                parts: list[str] = []
+                try:
+                    if rr is not None:
+                        parts.append(f"RR={float(rr):.2f}")
+                except Exception:
+                    pass
+                try:
+                    if pv is not None:
+                        parts.append(f"{p_label}={float(pv):.3g}")
+                except Exception:
+                    pass
+                try:
+                    if st is not None:
+                        parts.append(f"stat={float(st):.2f}")
+                except Exception:
+                    pass
+                if parts:
+                    ttl += " (" + ", ".join(parts) + ")"
+            return ttl
 
-    def _draw_grid(
-        parent_gs,
-        clusters: list[dict],
-        cmap: str,
-        label: str,
-        consensus_areas: list[int] | None = None,
-        consensus_title: str | None = None,
-        consensus_cmap: str = "Greens",
-    ):
-        if not clusters and not consensus_areas:
-            ax = fig.add_subplot(parent_gs)
-            ax.set_axis_off()
-            ax.set_title(f"No {label} clusters")
-            return
-        rows = (len(clusters) + cols - 1) // cols if clusters else 0
-        add_consensus = bool(consensus_areas)
-        rows_total = rows + (1 if add_consensus else 0)
-        rows_total = max(rows_total, 1)
-        subgs = parent_gs.subgridspec(rows_total, cols)
-        # draw clusters grid
-        for i, cl in enumerate(clusters):
-            r, c = divmod(i, cols)
-            ax = fig.add_subplot(subgs[r, c])
-            plot_cluster_membership(
-                geodata,
-                cl,
-                id_col,
-                ax=ax,
-                cmap=cmap,
-                legend=False,
-                title=_format_title(i + 1, cl),
-            )
-        # hide extra in cluster grid
-        for j in range(len(clusters), rows * cols):
-            r, c = divmod(j, cols)
-            ax = fig.add_subplot(subgs[r, c])
-            ax.set_axis_off()
-        # draw consensus
-        if add_consensus:
-            axc = fig.add_subplot(subgs[rows_total - 1, 0])
-            cl = {"area": list(consensus_areas or [])}
-            plot_cluster_membership(
-                geodata,
-                cl,
-                id_col,
-                ax=axc,
-                cmap=consensus_cmap,
-                legend=False,
-                title=(consensus_title or "Consensus"),
-            )
-
-    if is_both:
-        _draw_grid(maps_gs[0], hot_list, hot_cmap, "HOT")
-        _draw_grid(maps_gs[1], cold_list, cold_cmap, "COLD")
-    else:
-        _draw_grid(
-            maps_gs[0],
-            cl_list,
-            hot_cmap,
-            "",
-            consensus_areas=consensus_areas,
-            consensus_title=consensus_title,
-            consensus_cmap=consensus_cmap,
-        )
-
-    def _draw_table(ax: Any, df: Any, columns: list[str], table_title: str | None = None) -> None:
-        ax.set_axis_off()
-        if table_title is not None:
-            ax.set_title(table_title, fontsize=10)
-        if table_max_rows == 0:
-            ax.text(0.5, 0.5, "Table suppressed", ha="center", va="center")
-            return
-        if df.empty:
-            ax.text(0.5, 0.5, "No clusters", ha="center", va="center")
-            return
-        cols_use = [column for column in columns if column in df.columns]
-        df_disp = df.iloc[:table_max_rows, :][cols_use].copy()
-        if "Rank" in df_disp.columns and "Kind" not in df_disp.columns:
-            df_disp.insert(
-                df_disp.columns.get_loc("Rank") + 1, "Kind", df_disp["Rank"].map(_rank_kind)
-            )
-        for col in ("Case", "Expected", "RR", "Stats", "P", "P_hot", "P_cold"):
-            if col in df_disp.columns:
-                df_disp[col] = df_disp[col].map(
-                    lambda x: f"{x:.3g}" if isinstance(x, (int, float)) else x
+        def _draw_grid(
+            parent_gs,
+            clusters: list[dict],
+            cmap: str,
+            label: str,
+            consensus_areas: list[int] | None = None,
+            consensus_title: str | None = None,
+            consensus_cmap: str = "Greens",
+        ):
+            if not clusters and not consensus_areas:
+                ax = fig.add_subplot(parent_gs)
+                ax.set_axis_off()
+                ax.set_title(f"No {label} clusters")
+                return
+            rows = (len(clusters) + cols - 1) // cols if clusters else 0
+            add_consensus = bool(consensus_areas)
+            rows_total = rows + (1 if add_consensus else 0)
+            rows_total = max(rows_total, 1)
+            subgs = parent_gs.subgridspec(rows_total, cols)
+            # draw clusters grid
+            for i, cl in enumerate(clusters):
+                r, c = divmod(i, cols)
+                ax = fig.add_subplot(subgs[r, c])
+                plot_cluster_membership(
+                    geodata,
+                    cl,
+                    id_col,
+                    ax=ax,
+                    cmap=cmap,
+                    legend=False,
+                    # The HOT/COLD maps of a BOTH report show each direction's own
+                    # one-sided p-value: a diagnostic, labelled so.  The
+                    # two-sided inference is the "BOTH primary (two-sided)" table.
+                    title=_format_title(i + 1, cl, "one-sided p" if is_both else "p"),
                 )
-        table = ax.table(cellText=df_disp.values, colLabels=df_disp.columns, loc="upper center")
-        table.auto_set_font_size(False)
-        table.set_fontsize(8)
-        table.scale(1.0, 1.2)
+            # hide extra in cluster grid
+            for j in range(len(clusters), rows * cols):
+                r, c = divmod(j, cols)
+                ax = fig.add_subplot(subgs[r, c])
+                ax.set_axis_off()
+            # draw consensus
+            if add_consensus:
+                axc = fig.add_subplot(subgs[rows_total - 1, 0])
+                cl = {"area": list(consensus_areas or [])}
+                plot_cluster_membership(
+                    geodata,
+                    cl,
+                    id_col,
+                    ax=axc,
+                    cmap=consensus_cmap,
+                    legend=False,
+                    title=(consensus_title or "Consensus"),
+                )
 
-    # The BOTH primary table is the inference authority.  Retain complete
-    # one-sided branch tables alongside it: the non-winning branch is diagnostic
-    # information, not a secondary of the winning two-sided primary.
-    if is_both:
-        tables_gs = gs[1].subgridspec(1, 3, wspace=0.25)
-        _draw_table(
-            fig.add_subplot(tables_gs[0]),
-            summarize_result(cast(BothResultDict, result)),
-            [
-                "Rank",
-                "Kind",
-                "Type",
-                "NumArea",
-                "Case",
-                "Expected",
-                "RR",
-                "Stats",
-                "P",
-                "P_hot",
-                "P_cold",
-            ],
-            "BOTH primary (two-sided)",
-        )
-        _draw_table(
-            fig.add_subplot(tables_gs[1]),
-            summarize_result(cast(ScanResultDict, hot)),
-            ["Rank", "Kind", "NumArea", "Case", "Expected", "RR", "Stats", "P"],
-            "HOT diagnostic (one-sided)",
-        )
-        _draw_table(
-            fig.add_subplot(tables_gs[2]),
-            summarize_result(cast(ScanResultDict, cold)),
-            ["Rank", "Kind", "NumArea", "Case", "Expected", "RR", "Stats", "P"],
-            "COLD diagnostic (one-sided)",
-        )
-    else:
-        _draw_table(
-            fig.add_subplot(gs[1]),
-            summarize_result(cast(ScanResultDict, result)),
-            ["Rank", "Kind", "Type", "NumArea", "Case", "Expected", "RR", "Stats", "P"],
-        )
+        if is_both:
+            _draw_grid(maps_gs[0], hot_list, hot_cmap, "HOT")
+            _draw_grid(maps_gs[1], cold_list, cold_cmap, "COLD")
+        else:
+            _draw_grid(
+                maps_gs[0],
+                cl_list,
+                hot_cmap,
+                "",
+                consensus_areas=consensus_areas,
+                consensus_title=consensus_title,
+                consensus_cmap=consensus_cmap,
+            )
 
-    if ext == ".html":
-        # Render to PNG in-memory and embed into an HTML document
-        import base64
-        import io
+        def _draw_table(
+            ax: Any, df: Any, columns: list[str], table_title: str | None = None
+        ) -> None:
+            ax.set_axis_off()
+            if table_title is not None:
+                ax.set_title(table_title, fontsize=10)
+            if table_max_rows == 0:
+                ax.text(0.5, 0.5, "Table suppressed", ha="center", va="center")
+                return
+            if df.empty:
+                ax.text(0.5, 0.5, "No clusters", ha="center", va="center")
+                return
+            cols_use = [column for column in columns if column in df.columns]
+            df_disp = df.iloc[:table_max_rows, :][cols_use].copy()
+            if "Rank" in df_disp.columns and "Kind" not in df_disp.columns:
+                df_disp.insert(
+                    df_disp.columns.get_loc("Rank") + 1, "Kind", df_disp["Rank"].map(_rank_kind)
+                )
 
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=200, bbox_inches="tight")
-        img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        safe_title = html.escape(str(title or "Clusters Report"), quote=True)
-        html_doc = f"""<!doctype html>
+            def _cell(value: Any, *, p_value: bool) -> Any:
+                # A missing p-value means the cluster was not Monte Carlo tested
+                # (simcount=0); say so instead of printing "nan".
+                if value is None or (isinstance(value, float) and math.isnan(value)):
+                    return "untested" if p_value else "n/a"
+                return f"{value:.3g}" if isinstance(value, (int, float)) else value
+
+            for col in ("Case", "Expected", "RR", "Stats", "P", "P_hot", "P_cold"):
+                if col in df_disp.columns:
+                    is_p = col in ("P", "P_hot", "P_cold")
+                    df_disp[col] = df_disp[col].map(lambda x, is_p=is_p: _cell(x, p_value=is_p))
+            table = ax.table(cellText=df_disp.values, colLabels=df_disp.columns, loc="upper center")
+            table.auto_set_font_size(False)
+            table.set_fontsize(8)
+            table.scale(1.0, 1.2)
+
+        # The BOTH primary table is the inference authority.  Retain complete
+        # one-sided branch tables alongside it: the non-winning branch is diagnostic
+        # information, not a secondary of the winning two-sided primary.
+        if is_both:
+            tables_gs = gs[1].subgridspec(1, 3, wspace=0.25)
+            _draw_table(
+                fig.add_subplot(tables_gs[0]),
+                summarize_result(cast(BothResultDict, result)),
+                [
+                    "Rank",
+                    "Kind",
+                    "Type",
+                    "NumArea",
+                    "Case",
+                    "Expected",
+                    "RR",
+                    "Stats",
+                    "P",
+                    "P_hot",
+                    "P_cold",
+                ],
+                "BOTH primary (two-sided)",
+            )
+            _draw_table(
+                fig.add_subplot(tables_gs[1]),
+                summarize_result(cast(ScanResultDict, hot)),
+                ["Rank", "Kind", "NumArea", "Case", "Expected", "RR", "Stats", "P"],
+                "HOT diagnostic (one-sided)",
+            )
+            _draw_table(
+                fig.add_subplot(tables_gs[2]),
+                summarize_result(cast(ScanResultDict, cold)),
+                ["Rank", "Kind", "NumArea", "Case", "Expected", "RR", "Stats", "P"],
+                "COLD diagnostic (one-sided)",
+            )
+        else:
+            _draw_table(
+                fig.add_subplot(gs[1]),
+                summarize_result(cast(ScanResultDict, result)),
+                ["Rank", "Kind", "Type", "NumArea", "Case", "Expected", "RR", "Stats", "P"],
+            )
+
+        if ext == ".html":
+            # Render to PNG in-memory and embed into an HTML document
+            import base64
+            import io
+
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", dpi=200, bbox_inches="tight")
+            img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            safe_title = html.escape(str(title or "Clusters Report"), quote=True)
+            html_doc = f"""<!doctype html>
 <html lang=\"en\">
 <head>
   <meta charset=\"utf-8\" />
@@ -357,12 +371,15 @@ def export_cluster_report(
 </body>
 </html>
 """
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(html_doc)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(html_doc)
+            plt.close(fig)
+            return
+        if ext == ".pdf":
+            fig.savefig(path, bbox_inches="tight")
+        else:
+            fig.savefig(path, bbox_inches="tight", dpi=300)
         plt.close(fig)
-        return
-    if ext == ".pdf":
-        fig.savefig(path, bbox_inches="tight")
-    else:
-        fig.savefig(path, bbox_inches="tight", dpi=300)
-    plt.close(fig)
+    except BaseException:
+        plt.close(fig)
+        raise

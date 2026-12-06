@@ -6,6 +6,7 @@ validation.py which re-exports the public names.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Iterable, Sequence
 
 import numpy as np
@@ -27,7 +28,10 @@ from ._utils import (
     validate_cluster_radius,
     validate_integer_parameter,
     validate_observed_array,
+    warn_at_caller,
 )
+
+_CONSENSUS_GRID_KEYS = frozenset({"K", "ralpha", "radius"})
 
 
 def consensus_sweep(
@@ -65,8 +69,10 @@ def consensus_sweep(
         Maximum cluster size (S) used in every scan run.
     grid : dict
         Parameter grid with optional keys ``'K'``, ``'ralpha'``, ``'radius'``.
-        Each value is a sequence of values to sweep.  Missing keys default to
-        ``[clustersize]``, ``[0.2]``, and ``[inf]`` respectively.
+        Each value is a sequence of values to sweep (a list, tuple, range or
+        array; a scalar or a string raises ``TypeError``).  Missing keys default
+        to ``[clustersize]``, ``[0.2]``, and ``[inf]`` respectively.  Any other
+        key raises ``ValueError``, so a mistyped key cannot be ignored silently.
     model, scanmethod, stattype, clustertype : str
         Forwarded to the core scanner unchanged.
     knn_mode, knn_refill_force : str, bool
@@ -78,7 +84,9 @@ def consensus_sweep(
     -------
     dict
         Keys: ``'freq'`` (per-area frequencies), ``'consensus'`` (area IDs ≥ threshold),
-        ``'runs'`` (total grid evaluations), ``'grid'`` (normalised grid dict).
+        ``'runs'`` (total grid evaluations), ``'grid'`` (normalised grid dict) and
+        ``'clustersize_effective'`` (``{K: min(clustersize, K)}``; a single warning
+        names the K values that cap it).
 
     Notes
     -----
@@ -125,6 +133,22 @@ def consensus_sweep(
             f"got coords={n_coords}, observed={n_areas}"
         )
     clustersize_i = validate_integer_parameter(clustersize, "clustersize", minimum=1)
+    # Validate the grid up front: it must be a mapping of known keys to non-empty
+    # sequences; a mistyped key would otherwise be ignored and its default swept.
+    if not isinstance(grid, Mapping):
+        raise TypeError(
+            "grid must be a dict with optional keys 'K', 'ralpha' and 'radius', "
+            f"got {type(grid).__name__}"
+        )
+    unknown_keys = sorted(repr(key) for key in grid if key not in _CONSENSUS_GRID_KEYS)
+    if unknown_keys:
+        raise ValueError(
+            f"unknown grid key(s) {', '.join(unknown_keys)}; "
+            "the allowed keys are 'K', 'ralpha' and 'radius'"
+        )
+    for key, value in grid.items():
+        if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+            raise TypeError(f"grid[{key!r}] must be a sequence of values to sweep, got {value!r}")
     ks_raw = list(grid.get("K", [clustersize_i]))
     alphas_raw = list(grid.get("ralpha", [0.2]))
     radii_raw = list(grid.get("radius", [float("inf")]))
@@ -152,6 +176,15 @@ def consensus_sweep(
 
     row_ptr, col_idx = _validate_csr_adjacency(adjacency, n_areas)
 
+    # Effective cluster size per K, with one cap warning for the whole grid.
+    clustersize_effective = {int(k): _resolve_clustersize(clustersize_i, k, warn=False) for k in ks}
+    capped = sorted(k for k, eff in clustersize_effective.items() if eff < clustersize_i)
+    if capped:
+        warn_at_caller(
+            f"clustersize ({clustersize_i}) exceeds K for K in {capped}; capping clustersize "
+            "to K in those grid cells (see the result's 'clustersize_effective')."
+        )
+
     counts = np.zeros(n_areas, dtype=float)
     runs = 0
     settings_base: dict[str, Any] = {
@@ -164,7 +197,7 @@ def consensus_sweep(
 
     for k_value in ks:
         for radius in radii:
-            clustersize_eff = _resolve_clustersize(clustersize_i, k_value)
+            clustersize_eff = clustersize_effective[int(k_value)]
             handle = build_validated_static_handle(
                 coords,
                 (row_ptr, col_idx),
@@ -188,21 +221,30 @@ def consensus_sweep(
     freq = (counts / max(1, runs)).tolist()
     consensus = [idx + 1 for idx, value in enumerate(freq) if value >= threshold_f]
     grid_norm = {"K": ks, "ralpha": alphas, "radius": radii}
-    return {"freq": freq, "consensus": consensus, "runs": int(runs), "grid": grid_norm}
+    return {
+        "freq": freq,
+        "consensus": consensus,
+        "runs": int(runs),
+        "grid": grid_norm,
+        "clustersize_effective": clustersize_effective,
+    }
 
 
 def trend_level_slope(
-    per_time: list[dict[str, Any]],
+    per_time: list[dict[str, Any]] | dict[str, Any],
     window: int = 3,
     use: str = "S",
     jaccard_threshold: float = 0.3,
+    *,
+    times: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Compute trend level and slope from time-series scan results.
 
     Parameters
     ----------
-    per_time : list of dict
-        The ``'per_time'`` list from a ``scan_series()`` result.
+    per_time : list of dict, or dict
+        The ``'per_time'`` list from a ``scan_series()`` result, or the whole
+        result, whose ``'times'`` labels are then used.
     window : int, default 3
         Trailing window over which to compute slope.
     use : str, default "S"
@@ -211,13 +253,35 @@ def trend_level_slope(
     jaccard_threshold : float, default 0.3
         Minimum Jaccard similarity between consecutive time-point cluster areas
         to treat them as the same persistent cluster segment.
+    times : sequence, optional
+        Time labels, one per slice (default: the result's ``'times'`` when a
+        whole result is passed, otherwise the slice positions).
 
     Returns
     -------
     dict
-        Keys: ``'times'``, ``'level'``, ``'slope'``, ``'level_last'``.
+        Keys: ``'times'`` (labels of the last segment's slices), ``'positions'``
+        (their 0-based slice positions), ``'level'``, ``'slope'`` (per unit of
+        slice position) and ``'level_last'``.
+
+    Notes
+    -----
+    ``use="S"`` needs Monte Carlo p-values. A slice without one (an untested
+    ``simcount=0`` result) raises ``ValueError`` instead of being scored as
+    p = 1; use ``use="LLR"`` for untested series.
     """
     import math as _math
+
+    if isinstance(per_time, dict):
+        if times is None:
+            times = per_time.get("times")
+        per_time = per_time.get("per_time", [])
+    per_time_list = list(per_time)
+    labels = list(range(len(per_time_list))) if times is None else list(times)
+    if len(labels) != len(per_time_list):
+        raise ValueError(
+            f"times must have one label per slice ({len(per_time_list)}), got {len(labels)}"
+        )
 
     window_i = validate_integer_parameter(window, "window", minimum=1)
     use_u = str(use).strip().upper()
@@ -243,11 +307,16 @@ def trend_level_slope(
         return -_math.log10(pval_f)
 
     series: list[tuple[int, list[int], float]] = []
-    for t_idx, result in enumerate(per_time):
+    for t_idx, result in enumerate(per_time_list):
         if not isinstance(result, dict):
             continue
         if result.get("type", "").upper() == "BOTH":
             result = result.get("primary", {})
+        if use_u == "S" and result.get("pval") is None:
+            raise ValueError(
+                f"slice {t_idx} is untested (no Monte Carlo p-value, as with simcount=0); "
+                "use='S' needs p-values, so pass use='LLR' or rerun with simcount > 0"
+            )
         area = [int(value) for value in result.get("area", [])]
         level = float(result.get("stats", 0.0)) if use_u == "LLR" else _score(result.get("pval"))
         series.append((t_idx, area, level))
@@ -274,12 +343,18 @@ def trend_level_slope(
     if current:
         segments.append(current)
     if not segments:
-        return {"times": [], "level": [], "slope": float("nan"), "level_last": 0.0}
+        return {
+            "times": [],
+            "positions": [],
+            "level": [],
+            "slope": float("nan"),
+            "level_last": 0.0,
+        }
 
     segment = segments[-1]
-    times = [entry[0] for entry in segment]
+    positions = [entry[0] for entry in segment]
     levels = [entry[2] for entry in segment]
-    tail_times = times[-window_i:]
+    tail_times = positions[-window_i:]
     tail_levels = levels[-window_i:]
     if len(tail_times) < 2:
         slope = 0.0
@@ -292,7 +367,8 @@ def trend_level_slope(
         denominator = float(np.sum((t_arr - t_mean) ** 2))
         slope = numerator / denominator if denominator > 0 else 0.0
     return {
-        "times": times,
+        "times": [labels[position] for position in positions],
+        "positions": positions,
         "level": levels,
         "slope": float(slope),
         "level_last": float(levels[-1] if levels else 0.0),
@@ -381,7 +457,7 @@ def stability_across_K(
     ks_raw = list(K_values)
     if not ks_raw:
         raise ValueError("K_values must contain at least one K")
-    n_areas = int(np.asarray(coords).shape[0])
+    coords, n_areas = _validate_coords_and_infer_N(coords)
     ks = [
         validate_integer_parameter(k_value, f"K_values[{idx}]", minimum=1, maximum=n_areas)
         for idx, k_value in enumerate(ks_raw)

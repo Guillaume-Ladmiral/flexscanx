@@ -18,15 +18,15 @@ py::object safe_ratio(double num_in, double den_in, double num_out, double den_o
   if (!ok_in || !ok_out)
     return py::none();
 
-  double p_in = num_in / den_in;
-  double p_out = num_out / den_out;
+  long double p_in = static_cast<long double>(num_in) / den_in;
+  long double p_out = static_cast<long double>(num_out) / den_out;
   if (!(p_out > 0.0) || !std::isfinite(p_out)) {
     if ((p_in > 0.0) && std::isfinite(p_in))
       return py::float_(std::numeric_limits<double>::infinity());
     return py::none();
   }
 
-  return py::float_(p_in / p_out);
+  return py::float_(static_cast<double>(p_in / p_out));
 }
 
 } // namespace
@@ -49,29 +49,33 @@ py::dict assemble_scan_result(const ScanExecutionContext &ctx, const ClusterSele
   out["expected"] = selection.mZ;
 
   double nG = 0.0;
-  double mG = 0.0;
+  long double outside_exposure = 0.0L;
+  auto member = area0.begin();
   for (size_t i = 0; i < observed.size(); ++i) {
     nG += observed[i];
-    mG += expected[i];
+    if (member != area0.end() && *member == static_cast<int>(i))
+      ++member;
+    else
+      outside_exposure += expected[i];
   }
 
   double nOut = nG - selection.nZ;
-  double mOut = mG - selection.mZ;
+  double mOut = static_cast<double>(outside_exposure);
   out["ratio_smoothing_applied"] =
       ctx.use_eb ? (ctx.eb_ok ? "EB" : "NONE") : (ctx.use_haldane ? "HALDANE" : "NONE");
 
   if (ctx.model == "POISSON") {
     py::object rate_ratio;
     if (ctx.use_eb && ctx.eb_ok) {
-      double lin = (ctx.eb_a + selection.nZ) / (ctx.eb_b + selection.mZ);
-      double lout = (ctx.eb_a + nOut) / (ctx.eb_b + mOut);
-      rate_ratio = safe_ratio(lin, 1.0, lout, 1.0);
+      long double lin = (ctx.eb_a + selection.nZ) / (ctx.eb_b + selection.mZ);
+      long double lout = (ctx.eb_a + nOut) / (ctx.eb_b + mOut);
+      const long double ratio = lin / lout;
+      rate_ratio = py::float_(static_cast<double>(ratio));
 
       double var_log_lin = fs_trigamma(ctx.eb_a + selection.nZ);
       double var_log_lout = fs_trigamma(ctx.eb_a + nOut);
       double se = std::sqrt(var_log_lin + var_log_lout);
-      double lr = std::log((lin > 0.0 && std::isfinite(lin)) ? lin : 1.0) -
-                  std::log((lout > 0.0 && std::isfinite(lout)) ? lout : 1.0);
+      double lr = static_cast<double>(std::log(ratio));
       double z = 1.96;
       out["Rate_Ratio_CI"] = py::make_tuple(std::exp(lr - z * se), std::exp(lr + z * se));
     } else {
@@ -138,7 +142,7 @@ py::dict assemble_scan_result(const ScanExecutionContext &ctx, const ClusterSele
     }
     out["rank"] = (int)rank;
     out["pval"] = double(rank) / double(simdist.size() + 1);
-    // MC-3: expose the per-direction full-region null-max array so the BOTH
+    // Expose the per-direction full-region null-max array so the BOTH
     // envelope can build the combined two-sided null in Python. Additive and
     // gated -- only emitted for the BOTH sub-scans (emit_sim_max), so the
     // single-direction HOT/COLD result dict is unchanged.

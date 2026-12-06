@@ -26,7 +26,7 @@ def test_scan_validation_errors():
     observed = [1, 2]
     expected = [1.0, 2.0]
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"clustersize must be >= 1"):
         p.scan(
             coords=x,
             adjacency=(row_ptr, col_idx),
@@ -34,7 +34,7 @@ def test_scan_validation_errors():
             expected=expected,
             clustersize=0,
         )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"ralpha must be in \[0,1\]"):
         p.scan(
             coords=x,
             adjacency=(row_ptr, col_idx),
@@ -42,7 +42,7 @@ def test_scan_validation_errors():
             expected=expected,
             ralpha=-0.1,
         )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"clusterradius must be non-negative"):
         p.scan(
             coords=x,
             adjacency=(row_ptr, col_idx),
@@ -59,7 +59,7 @@ def test_scan_series_validation_errors():
     row_ptr = [0, 1, 2]
     col_idx = [1, 0]
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"clustersize must be >= 1"):
         p.scan_series(
             observed=obs,
             expected=exp,
@@ -67,7 +67,7 @@ def test_scan_series_validation_errors():
             adjacency=(row_ptr, col_idx),
             clustersize=0,
         )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"ralpha must be in \[0,1\]"):
         p.scan_series(
             observed=obs,
             expected=exp,
@@ -75,7 +75,7 @@ def test_scan_series_validation_errors():
             adjacency=(row_ptr, col_idx),
             ralpha=2.0,
         )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"clusterradius must be non-negative"):
         p.scan_series(
             observed=obs,
             expected=exp,

@@ -11,24 +11,31 @@ maximum ... as if it were the primary cluster", i.e. the *unconditional full-reg
 null.
 
 Through 0.0.2 flexscanx recomputed that null with already-detected areas excluded
-(a *conditional* null). Because ``max over (windows that avoid detected) <= max over
-(all windows)``, the conditional null's maxima are smaller, so secondary p-values
-were anti-conservative versus the paper (report §5 "MC-6 / ENUM-5"; ISSUES_AND_FIXES
-A7). The fix ranks each secondary against the full-region primary null by default
-(``secondary_null="full"``); ``secondary_null="conditional"`` restores the prior
-behaviour.
+(a *conditional* null). The fix ranks each secondary against the full-region primary
+null by default (``secondary_null="full"``); ``secondary_null="conditional"`` keeps
+the conditional null available.
+
+Since 2026-11-23 (IA-03, owner decision A) a secondary may use only windows of the
+primary's own family that avoid the detected areas.  The conditional family is then a
+subset of the full one, so ``max over (windows that avoid detected) <= max over (all
+windows)`` holds replicate by replicate, and on identical replicates (no early
+stopping) the conditional p-value can never exceed the full one.  Before that
+decision secondaries could use circles with gaps or refilled neighbourhoods, and the
+ordering failed on some data.  Because the conditional family changed, the
+conditional value no longer reproduces the 0.0.2 number exactly (rank 180 then).
 
 These pins lock:
   * the MLC/primary is byte-identical under either null (DEF-STOP: the switch only
     affects secondaries),
   * the new default makes the secondary p-value MORE conservative (>= the old
     conditional value) -- a deliberate, correct behaviour change, not a regression,
-  * ``secondary_null="conditional"`` reproduces the exact pre-fix p-value, and
+  * the ``secondary_null="conditional"`` value (a regression anchor re-captured on
+    2026-11-23 after IA-03), and
   * the new default is deterministic for a fixed seed.
 
-The numeric anchors were captured from the clean 0.0.2 rebuild that introduced the
-fix; the conditional values are the genuine pre-fix numbers (that code path is
-byte-unchanged -- only its reachability is now gated on ``secondary_null``).
+The full-null anchors were captured from the clean 0.0.2 rebuild that introduced the
+fix; the conditional anchor was re-captured after IA-03 changed the conditional
+window family.
 
 Style mirrors ``tests/test_gate4_both_alpha_split.py`` (small coords + CSR adjacency
 driving ``flexscanx.scan``).
@@ -62,11 +69,12 @@ _PRIMARY_AREA_1B = [3, 4, 5]
 _PRIMARY_STATS = 14.622015801739849
 _SECONDARY_AREA_1B = [9, 10, 11]
 _SECONDARY_STATS = 2.501568054672674
-# Full-region null (new default, Option A) vs conditional null (prior behaviour).
+# Full-region null (new default, Option A) vs conditional null.  The conditional
+# anchor was 180 (0.180) under the pre-IA-03 family with refill; re-captured 2026-11-23.
 _SECONDARY_RANK_FULL = 255
 _SECONDARY_PVAL_FULL = 255 / (_SIMCOUNT + 1)  # 0.255
-_SECONDARY_RANK_CONDITIONAL = 180
-_SECONDARY_PVAL_CONDITIONAL = 180 / (_SIMCOUNT + 1)  # 0.180
+_SECONDARY_RANK_CONDITIONAL = 168
+_SECONDARY_PVAL_CONDITIONAL = 168 / (_SIMCOUNT + 1)  # 0.168
 
 
 def _chain(n: int) -> tuple[np.ndarray, tuple[list[int], list[int]]]:
@@ -165,7 +173,8 @@ class TestMC6SecondaryFullRegionNull:
         # Same cluster is detected either way (the window search is unchanged).
         assert _areas(full) == _SECONDARY_AREA_1B == _areas(conditional)
         assert full["stats"] == pytest.approx(conditional["stats"], rel=1e-12)
-        # Full-region maxima >= conditional maxima -> full rank/p-value is larger.
+        # Nested window families on identical replicates (IA-03): full-region maxima
+        # >= conditional maxima, so the full rank/p-value is never smaller.
         assert full["pval"] >= conditional["pval"]
         assert full["pval"] > conditional["pval"], "expected a strict gap on this data"
 
@@ -178,9 +187,9 @@ class TestMC6SecondaryFullRegionNull:
         assert secondary["rank"] == _SECONDARY_RANK_FULL
         assert secondary["pval"] == pytest.approx(_SECONDARY_PVAL_FULL)
 
-    def test_conditional_reproduces_prefix_value(self) -> None:
-        """Back-compat: ``secondary_null="conditional"`` reproduces the exact
-        pre-fix (anti-conservative) secondary p-value."""
+    def test_conditional_value_is_pinned(self) -> None:
+        """``secondary_null="conditional"`` ranks the secondary against the maxima over
+        windows of the primary's family that avoid the detected areas (IA-03)."""
         secondary = _first_secondary(_scan("conditional"))
         assert secondary["rank"] == _SECONDARY_RANK_CONDITIONAL
         assert secondary["pval"] == pytest.approx(_SECONDARY_PVAL_CONDITIONAL)

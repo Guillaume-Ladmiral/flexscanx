@@ -5,29 +5,45 @@ import flexscanx.api as api
 
 
 def test_scan_mc_alias_flag_smoke(monkeypatch):
-    monkeypatch.setenv("FLEXSCANX_MC_ALIAS", "1")
     x = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]])
     row_ptr = [0, 1, 3, 5, 6]
     col_idx = [1, 0, 2, 1, 3, 2]
     observed = [10, 6, 2, 1]
     expected = [5.0, 5.0, 5.0, 5.0]
-    res = p.scan(
-        coords=x,
-        adjacency=(row_ptr, col_idx),
-        observed=observed,
-        expected=expected,
-        model="POISSON",
-        scanmethod="FLEXIBLE",
-        stattype="RESTRICTED",
-        clustertype="HOT",
-        clustersize=3,
-        ralpha=0.2,
-        K=3,
-        simcount=99,
-        seed=123,
-    )
-    assert isinstance(res, dict)
-    assert 1 <= int(res.get("rank", 1)) <= 100
+
+    def run() -> dict:
+        return p.scan(
+            coords=x,
+            adjacency=(row_ptr, col_idx),
+            observed=observed,
+            expected=expected,
+            model="POISSON",
+            scanmethod="FLEXIBLE",
+            stattype="RESTRICTED",
+            clustertype="HOT",
+            clustersize=3,
+            ralpha=0.2,
+            K=3,
+            simcount=99,
+            seed=123,
+        )
+
+    # The environment flag must reach the engine and be recorded, and the run
+    # must produce a real Monte Carlo rank (IA-35, FX-27: a `.get("rank", 1)`
+    # default used to let a missing rank pass, and the flag was never checked).
+    monkeypatch.setenv("FLEXSCANX_MC_ALIAS", "1")
+    res = run()
+    settings = res["scan_settings"]
+    assert settings["mc_use_alias"] is True
+    assert settings["mc_use_alias_requested"] is False
+    assert settings["mc_alias_env_override"] is True
+    assert 1 <= int(res["rank"]) <= 100
+    assert float(res["pval"]) == int(res["rank"]) / 100
+
+    monkeypatch.setenv("FLEXSCANX_MC_ALIAS", "0")
+    off = run()
+    assert off["scan_settings"]["mc_use_alias"] is False
+    assert off["scan_settings"]["mc_alias_env_override"] is False
 
 
 def _fake_ensure_static_handle(

@@ -95,14 +95,25 @@ def calibrate_llr_threshold(
         Not accepted for POISSON (pass *expected* instead).
     model : str, default "POISSON"
         Statistical model: ``'POISSON'`` or ``'BINOMIAL'``.
+    scanmethod, stattype : str
+        As in ``scan()`` (``'FLEXIBLE'``/``'CIRCULAR'``, ``'RESTRICTED'``/``'ORIGINAL'``).
+    clustertype : str, default "HOT"
+        ``'HOT'`` or ``'COLD'``; unlike ``scan()``, ``'BOTH'`` is rejected: calibrate
+        each direction separately.
     K : int
         KNN horizon to calibrate for.
     clustersize : int
-        Maximum cluster size to calibrate for.
+        Maximum cluster size to calibrate for. A value above K is capped to K
+        with a ``UserWarning``, as in ``scan()``; the result records the size used.
+    clusterradius : float, default inf
+        Maximum centre radius, as in ``scan()``.
+    ralpha : float, default 0.2
+        RESTRICTED gate threshold, as in ``scan()``; use the value of the final scan.
     n_sims : int, default 999
         Number of null simulations (must be >= 1).
     alpha : float, default 0.05
-        Significance level for the tau quantile.
+        Target significance level. The threshold is decided with ``stats > tau``
+        (see Returns).
     seed : int, optional
         RNG seed for reproducibility. Seeded, reconstructable calibrations may
         use the persistent cache. ``None`` draws fresh entropy and deliberately
@@ -115,7 +126,8 @@ def calibrate_llr_threshold(
     knn_mode : str, default "K_REFILL"
         KNN precompute mode for a newly built handle.
     knn_refill_force : bool, optional
-        Force K_REFILL on large N for a newly built handle. ``None`` (default)
+        Build the K_REFILL extended list on large N for a newly built handle (no
+        effect on results). ``None`` (default)
         leaves the build-time guardrail in place and is the only value accepted
         beside a reused *handle*, whose refill behaviour is already fixed.
     rantype : str, optional
@@ -125,10 +137,22 @@ def calibrate_llr_threshold(
     Returns
     -------
     dict
-        Keys: ``'tau'``, ``'mu'``, ``'sigma'``, ``'alpha'``, ``'n_sims'``.
-        Seeded results are cached on disk with integrity protection and keyed by
-        all calibration parameters. Unseeded and opaque-handle results are not
-        persisted.
+        Keys: ``'tau'``, ``'mu'``, ``'sigma'``, ``'alpha'``, ``'alpha_attainable'``,
+        ``'n_sims'``, ``'clustersize_effective'``. ``tau`` is the ``k``-th largest simulated
+        null maximum, with ``k`` the largest integer such that ``k / (B + 1) <= alpha`` for
+        ``B`` completed replicates. Declaring significance with the strict ``stats > tau``
+        is exactly the Monte Carlo rule ``rank / (B + 1) <= alpha`` on this null sample,
+        ties included. For exchangeable scores at fixed B, the false-alarm probability
+        is at most ``alpha_attainable``
+        (``k / (B + 1)``, never above ``alpha``). When ``alpha * (B + 1) < 1`` no level-alpha
+        decision exists. In that case
+        ``tau`` is ``+inf``, ``alpha_attainable`` is 0, a ``UserWarning`` is emitted and the
+        result is not cached. BINOMIAL returns the ``fitted_common_probability`` used
+        for the parametric bootstrap. Its rejection probability can exceed alpha.
+        Seeded results are cached on disk with integrity protection
+        and keyed by all calibration parameters, including the ``FLEXSCANX_MC_ALIAS``
+        sampler switch. Unseeded and opaque-handle results are not persisted. A malformed or
+        inaccessible cache is skipped with a warning.
     """
     core = _require_core()
     # Read everything that tests monkeypatch from THIS module's namespace.
@@ -192,9 +216,6 @@ def calibrate_llr_threshold(
 
 
 # ---------------------------------------------------------------------------
-# Graph-based validation metrics
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 # Consensus and trend utilities
 # ---------------------------------------------------------------------------
 from ._consensus import (  # noqa: E402  (facade: late re-export after shim defs)
@@ -203,6 +224,10 @@ from ._consensus import (  # noqa: E402  (facade: late re-export after shim defs
     stability_across_K,
     trend_level_slope,
 )
+
+# ---------------------------------------------------------------------------
+# Graph-based validation metrics
+# ---------------------------------------------------------------------------
 from ._graph_metrics import (  # noqa: E402  (facade: late re-export after shim defs)
     boundary_contrast,
     conductance,

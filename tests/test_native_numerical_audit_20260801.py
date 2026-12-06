@@ -120,14 +120,15 @@ def test_original_llr_retains_small_positive_large_denominator_signal(model: str
 
 
 @pytest.mark.parametrize(
-    ("function", "args"),
+    ("function", "args", "message"),
     [
-        (core.poisson_middle_p_upper, (1, -1.0)),
-        (core.poisson_middle_p_lower, (1, float("nan"))),
-        (core.binomial_middle_p_upper, (1, -1, 0.5)),
-        (core.binomial_middle_p_lower, (1, 2, 1.1)),
+        (core.poisson_middle_p_upper, (1, -1.0), "mean must be finite and non-negative"),
+        (core.poisson_middle_p_lower, (1, float("nan")), "mean must be finite and non-negative"),
+        (core.binomial_middle_p_upper, (1, -1, 0.5), "n must be non-negative"),
+        (core.binomial_middle_p_lower, (1, 2, 1.1), r"p must be finite and lie in \[0, 1\]"),
     ],
 )
-def test_direct_middle_p_bindings_reject_invalid_distribution_parameters(function, args):
-    with pytest.raises(ValueError):
+def test_direct_middle_p_bindings_reject_invalid_distribution_parameters(function, args, message):
+    # Each case names the parameter it rejects (IA-35, FX-27: no `match` before).
+    with pytest.raises(ValueError, match=message):
         function(*args)

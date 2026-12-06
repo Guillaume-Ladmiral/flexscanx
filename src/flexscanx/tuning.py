@@ -5,6 +5,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from . import api as _api
+from ._scan_internal import _cross_model_denominator_error, _normalize_model_and_rantype
 from ._stability import (
     StabilityMetrics,
     StabilityThresholds,
@@ -13,11 +14,9 @@ from ._stability import (
 )
 from ._utils import (
     _validate_coords_and_infer_N,
+    _validate_csr_adjacency,
     ensure_static_handle,
-    validate_binomial_population,
-    validate_expected_array,
     validate_integer_parameter,
-    validate_observed_array,
 )
 from .helpers import cluster_pool as _clusters_to_sets
 
@@ -28,7 +27,7 @@ _DEFAULT_K_MIN: int = 8  # hard lower bound on K
 _DEFAULT_S_MIN: int = 5  # hard lower bound on S
 # The default floors scale with N at half the rate of the start values.  Scaling
 # S_min by the same 12 % as S_start made the two coincide for every N in
-# 17..41, so the cluster-size descent had no room by construction (FXA-185).
+# 17..41, so the cluster-size descent had no room by construction.
 _DEFAULT_S_MIN_FRAC: float = 0.06  # S_min = 6% of N, capped at _DEFAULT_S_MIN
 _DEFAULT_K_CAP: int = 500  # upper cap on K_start
 _DEFAULT_K_FLOOR: int = 15  # minimum default K_start before N-specific clipping
@@ -214,7 +213,11 @@ def find_stable_params_all(
     n_jobs_centers: int | None = None,
     secondary_stats_stop: float | None = None,
 ) -> dict[str, Any]:
-    """Select the smallest (K, S) with stable cluster sets when increasing either knob.
+    """Select the smallest stable (K, S) by top-down descent.
+
+    Starting from large values, each knob is decreased while the pooled cluster
+    set stays stable against the previous setting, so the result is the smallest
+    (K, S) at which the cluster set is still stable.
 
     Policy
     - Uses K_FIXED, simcount=0, and the given stopping rule (secondary_stats_stop) consistently.
@@ -226,9 +229,9 @@ def find_stable_params_all(
     - 'trace': list of steps and stability checks
     - 'metrics': per (K,S) caches of pool sizes and (optional) neighbor stability metrics
     """
-    coords = np.asarray(coords, dtype=float)
-    row_ptr, col_idx = adjacency
-    N = int(coords.shape[0])
+    # Validate like every other entry point, so errors name the parameter.
+    coords, N = _validate_coords_and_infer_N(coords)
+    row_ptr, col_idx = _validate_csr_adjacency(adjacency, N)
 
     stepK_f = float(stepK)
     stepS_f = float(stepS)
@@ -371,7 +374,7 @@ def find_stable_params_all(
         S_vals = [int(S0)]
         while True:
             # See dec_axis_K: step by at least one while a smaller feasible value
-            # exists, and stop only at the floor (FXA-185).
+            # exists, and stop only at the floor.
             S_next = max(min(int(round(stepS_f * S_vals[-1])), S_vals[-1] - 1), int(S_min))
             if require_K_gt_S and int(K) <= S_next:
                 break
@@ -447,8 +450,14 @@ def grid_search_stable(
     seed: int | None = None,
     n_jobs_centers: int | None = None,
     secondary_stats_stop: float | None = None,
+    coverage_floor: float = 0.5,
 ) -> Any:
-    """Evaluate a (K, S) grid and compute stability metrics vs an anchor setting."""
+    """Evaluate a (K, S) grid and compute stability metrics vs an anchor setting.
+
+    ``coverage_floor`` is the Jaccard overlap a matched cluster needs to count
+    towards ``coverage`` (as in ``match_clusters_jaccard`` and
+    ``StabilityThresholds.coverage_floor``).
+    """
     try:
         import pandas as pd  # type: ignore[import-untyped]
     except ImportError as e:  # pragma: no cover - optional dependency
@@ -458,6 +467,7 @@ def grid_search_stable(
     s_values = list(S_grid)
     if not k_values or not s_values:
         raise ValueError("K_grid and S_grid must be non-empty")
+    coverage_floor_f = float(StabilityThresholds(coverage_floor=coverage_floor).coverage_floor)
 
     # Pre-build one precompute handle per unique K to avoid redundant O(N·K) work per grid cell.
     coords, N = _validate_coords_and_infer_N(coords)
@@ -551,7 +561,7 @@ def grid_search_stable(
     pool_anchor = pools.get(anchor, [])
     for row in rows:
         m = match_clusters_jaccard(
-            pools[(int(row["K"]), int(row["S"]))], pool_anchor, coverage_floor=0.5
+            pools[(int(row["K"]), int(row["S"]))], pool_anchor, coverage_floor=coverage_floor_f
         )
         row["mean_jaccard"] = float(m.mean_jaccard)
         row["min_jaccard"] = float(m.min_jaccard)
@@ -575,12 +585,35 @@ def screen_stable_significant(
     thresholds: StabilityThresholds | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Filter grid_search_stable output to stable and significant settings."""
+    """Filter grid_search_stable output to stable and significant settings.
+
+    The selection looks at Monte Carlo p-values across the whole (K, S) grid, so
+    the p-value of a selected setting is not a valid level-alpha test: choosing
+    the best of several correlated tests carries no error guarantee.
+    Treat the result as a screen and confirm a chosen (K, S) on independent data,
+    or fix (K, S) before testing.
+    """
     alpha_f = float(alpha)
     if not np.isfinite(alpha_f):
         raise ValueError(f"alpha must be finite, got {alpha!r}")
     if not 0.0 < alpha_f < 1.0:
         raise ValueError(f"alpha must be in (0,1), got {alpha}")
+
+    thr = thresholds or StabilityThresholds()
+    thr.__post_init__()
+    # The coverage values must be computed with the floor the thresholds judge
+    # them by; grid_search_stable used a fixed 0.5 before.
+    if "coverage_floor" in kwargs:
+        floor = float(
+            StabilityThresholds(coverage_floor=kwargs.pop("coverage_floor")).coverage_floor
+        )
+        if thresholds is not None and floor != float(thr.coverage_floor):
+            raise ValueError(
+                "coverage_floor contradicts thresholds.coverage_floor; pass it once, "
+                "through thresholds"
+            )
+    else:
+        floor = float(thr.coverage_floor)
 
     df = grid_search_stable(
         coords=coords,
@@ -591,13 +624,11 @@ def screen_stable_significant(
         K_grid=K_grid,
         S_grid=S_grid,
         simcount=simcount,
+        coverage_floor=floor,
         **kwargs,
     )
     if df.empty:
         return df
-
-    thr = thresholds or StabilityThresholds()
-    thr.__post_init__()
     stable_mask = (
         (df["mean_jaccard"] >= float(thr.mean_jaccard))
         & (df["min_jaccard"] >= float(thr.min_jaccard))
@@ -620,7 +651,13 @@ def find_stable_params_all_series(
 ) -> dict[str, Any]:
     """Run find_stable_params_all independently per time slice and aggregate."""
     obs = np.asarray(observed)
-    model_u = str(kwargs.get("model", "POISSON")).upper()
+    # Validate the name as scan() does, so an unknown or padded name is rejected
+    # as such rather than treated as POISSON.
+    model_u, _ = _normalize_model_and_rantype(kwargs.get("model", "POISSON"), None)
+    # Reject the wrong-model denominator, as scan_series does.
+    cross_model = _cross_model_denominator_error(model_u, expected, population)
+    if cross_model is not None:
+        raise ValueError(cross_model)
     raw_denom = population if model_u == "BINOMIAL" else expected
     if raw_denom is None:
         denom_name = "population" if model_u == "BINOMIAL" else "expected"
@@ -635,14 +672,6 @@ def find_stable_params_all_series(
     n_areas = int(obs.shape[1])
     if T < 1:
         raise ValueError("observed must contain at least one time slice")
-    obs = validate_observed_array(obs.reshape(-1)).reshape(obs.shape)
-    if model_u == "BINOMIAL":
-        denom = validate_binomial_population(denom.reshape(-1)).reshape(denom.shape)
-        if np.any(obs > denom):
-            raise ValueError("observed counts cannot exceed population for BINOMIAL model")
-    else:
-        denom = validate_expected_array(denom.reshape(-1), allow_zero=True).reshape(denom.shape)
-
     per_time: list[dict[str, Any]] = []
     k_vals: list[int] = []
     s_vals: list[int] = []
@@ -652,12 +681,8 @@ def find_stable_params_all_series(
             coords=coords,
             adjacency=adjacency,
             observed=obs[t].tolist(),
-            expected=(
-                np.asarray(denom[t], dtype=float).tolist() if model_u != "BINOMIAL" else None
-            ),
-            population=(
-                np.asarray(denom[t], dtype=float).tolist() if model_u == "BINOMIAL" else None
-            ),
+            expected=(denom[t].tolist() if model_u != "BINOMIAL" else None),
+            population=(denom[t].tolist() if model_u == "BINOMIAL" else None),
             **kwargs,
         )
         best = sel["best"]

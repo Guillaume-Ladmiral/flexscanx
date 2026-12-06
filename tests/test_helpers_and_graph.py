@@ -67,13 +67,16 @@ def test_filter_significant_clusters_applies_alpha_and_tau():
         "secondaries": [
             {"area": [2], "pval": 0.01, "stats": 3.0},
             {"area": [3], "pval": 0.20, "stats": 10.0},
+            # Tied with tau: not significant.  The tie-aware rule stats > tau is the
+            # Monte Carlo rule rank/(B+1) <= alpha on the calibration sample (IA-01).
             {"area": [4], "pval": 0.01, "stats": 8.0},
+            {"area": [5], "pval": 0.01, "stats": 8.5},
         ],
     }
 
     pool = pfs.filter_significant_clusters(result, alpha=0.05, tau=8.0)
 
-    assert pool == [frozenset([1]), frozenset([4])]
+    assert pool == [frozenset([1]), frozenset([5])]
 
 
 def test_filter_significant_clusters_rejects_radius_on_bare_pool():
@@ -95,11 +98,22 @@ def test_csr_knn_from_coords_rejects_unknown_backend():
 
 
 def test_csr_knn_tie_breaking_matches_backends_by_distance_then_index():
+    """Ties are broken by (distance, index), and both backends agree.
+
+    IA-35 (FX-27): the test compared the two backends with each other only, so a
+    shared tie-break error would pass; the expected graph is now derived by hand.
+    Directed 2-nearest lists: area 0 has four neighbours at distance 1 and keeps
+    1 and 2; areas 1 and 2 keep 0 (distance 1) and then 3 over 4 (both sqrt 2);
+    areas 3 and 4 keep 0 and then 1 over 2.  The union is symmetrised.
+    """
+    pytest.importorskip("sklearn")  # the BallTree backend needs scikit-learn
     coords = np.array([[0.0, 0.0], [1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]])
+    expected = ([0, 4, 7, 9, 12, 14], [1, 2, 3, 4, 0, 3, 4, 0, 3, 0, 1, 2, 0, 1])
 
     kdtree = csr_knn_from_coords(coords, k=2, backend="kdtree")
     balltree = csr_knn_from_coords(coords, k=2, backend="balltree")
 
+    assert (list(kdtree[0]), list(kdtree[1])) == expected
     assert kdtree == balltree
 
 
@@ -124,6 +138,7 @@ def test_csr_knn_rejects_invalid_numeric_inputs(coords, k, radius, message):
 
 
 def test_csr_haversine_interprets_coordinates_as_longitude_latitude():
+    pytest.importorskip("sklearn")  # haversine runs on the BallTree backend
     lon_lat = np.array([[0.0, 68.0], [135.0, 71.0], [-107.0, 81.0], [134.0, 70.0]])
 
     row_ptr, col_idx = csr_knn_from_coords(lon_lat, k=1, metric="haversine", backend="balltree")
@@ -174,10 +189,12 @@ def test_graph_contiguity_builders():
     rp_r, ci_r = pfs.rook_adjacency(gdf)
     # basic invariants
     assert len(rp_q) == len(rp_r) == len(gdf) + 1
-    # top-left (id=1) has at least 2 queen neighbors and 2 rook neighbors in this grid
-    deg_q_1 = rp_q[1] - rp_q[0]
-    deg_r_1 = rp_r[1] - rp_r[0]
-    assert deg_q_1 >= 2 and deg_r_1 >= 2
+    # Rows are bottom-left, bottom-right, top-left, top-right (y grows upward).
+    # Queen: every cell touches the other three (diagonals share a corner).
+    # Rook: only edge-sharing cells.  (IA-35, tests A F6: "degree >= 2" accepted
+    # either builder for the other.)
+    assert (list(rp_q), list(ci_q)) == ([0, 3, 6, 9, 12], [1, 2, 3, 0, 2, 3, 0, 1, 3, 0, 1, 2])
+    assert (list(rp_r), list(ci_r)) == ([0, 2, 4, 6, 8], [1, 2, 0, 3, 0, 3, 1, 2])
 
 
 def test_graph_contiguity_follows_geodataframe_row_order():
@@ -205,30 +222,30 @@ def test_graph_contiguity_follows_geodataframe_row_order():
     assert col_idx == [2, 3, 2, 3, 0, 1, 0, 1]
 
 
-def test_graph_contiguity_passes_use_index_false(monkeypatch):
+def test_graph_contiguity_does_not_consult_libpysal(monkeypatch):
+    """Contiguity is evaluated with shapely on every installation (FXA-164).
+
+    IA-35 (tests A F5, R30): this test used to patch libpysal's Queen and Rook with
+    dummies asserting ``use_index=False``, but graph.py no longer calls libpysal,
+    so the dummies never ran and the test asserted nothing about them.  It now
+    checks the documented behaviour: libpysal is not called at all.
+    """
     import libpysal.weights as weights
 
     from flexscanx import graph as graph_mod
 
-    class _DummyW:
-        def __init__(self):
-            self.id_order = [0, 1]
-            self.neighbors = {0: [1], 1: [0]}
+    calls: list[str] = []
 
-    class _DummyQueen:
-        @staticmethod
-        def from_dataframe(gdf, **kwargs):
-            assert kwargs["use_index"] is False
-            return _DummyW()
+    class _Refuse:
+        def __init__(self, name: str) -> None:
+            self.name = name
 
-    class _DummyRook:
-        @staticmethod
-        def from_dataframe(gdf, **kwargs):
-            assert kwargs["use_index"] is False
-            return _DummyW()
+        def from_dataframe(self, *args, **kwargs):
+            calls.append(self.name)
+            raise AssertionError(f"libpysal {self.name} was consulted")
 
-    monkeypatch.setattr(weights, "Queen", _DummyQueen)
-    monkeypatch.setattr(weights, "Rook", _DummyRook)
+    monkeypatch.setattr(weights, "Queen", _Refuse("Queen"))
+    monkeypatch.setattr(weights, "Rook", _Refuse("Rook"))
 
     gdf = gpd.GeoDataFrame(
         {
@@ -244,6 +261,7 @@ def test_graph_contiguity_passes_use_index_false(monkeypatch):
 
     assert graph_mod.csr_from_geodataframe_contiguity(gdf, method="queen") == ([0, 1, 2], [1, 0])
     assert graph_mod.csr_from_geodataframe_contiguity(gdf, method="rook") == ([0, 1, 2], [1, 0])
+    assert calls == []
 
 
 def test_contiguity_rejects_unknown_method():

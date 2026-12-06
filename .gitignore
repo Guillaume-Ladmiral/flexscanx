@@ -153,12 +153,15 @@ MAJOR_FIXES_SUMMARY.md
 MODERATE_FIXES_SUMMARY.md
 outputs/theory_*_extract.txt
 
-# Generated documentation-audit artifacts (archived location)
-archive/generated/.audit_*.txt
+# Local audit runs write their records here; they are not part of the project
+/archive/
 
-# Generated timestamped audit reports are archival outputs, not release-tree inputs
-archive/reports/[0-9][0-9][0-9][0-9]/20*/
-archive/reports/20*T*/
+# Local copies of reference papers (not distributed)
+DOCUMENTATION/PyFlexscan_Deployment.pdf
+DOCUMENTATION/tango2010.pdf
+DOCUMENTATION/tango2016.pdf
+DOCUMENTATION/Tango-2021-spatial-scan-statistics-can-be-dangerous.pdf
+DOCUMENTATION/Tango&Takahashi_2005_FlexiblyShapedSpatialScanStatistic.pdf
 
 **/*.quarto_ipynb
 vignettes/**/*.html

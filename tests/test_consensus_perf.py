@@ -45,6 +45,10 @@ def test_consensus_sweep_smoke():
     assert "freq" in res and "consensus" in res
     assert len(res["freq"]) == 16
     assert res["runs"] == 4  # 2 K * 2 ralpha * 1 radius
+    # The planted hot pair (12 and 11 cases, 1-based areas 6 and 7) is chosen in
+    # every run and nothing else is (IA-35, tests A F10: contents were never checked).
+    assert res["freq"] == [1.0 if i in (5, 6) else 0.0 for i in range(16)]
+    assert list(res["consensus"]) == [6, 7]
 
 
 def test_consensus_sweep_rejects_removed_seed_parameter():

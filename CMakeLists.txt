@@ -14,7 +14,10 @@ find_package(Threads REQUIRED)
 option(FLEXSCANX_BUILD_PYEXT "Build Python extension module" ON)
 
 if (FLEXSCANX_BUILD_PYEXT)
-  # Extract version from pyproject.toml for single source of truth
+  # Extract version from pyproject.toml for single source of truth.  The regex takes
+  # the FIRST `version = "..."` line and only digits and dots: correct while
+  # [project].version is the first such line and has no pre-release suffix
+  # ("0.4.0rc1" would become "0.4.0"); revisit both assumptions if either changes.
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml" PYPROJECT_CONTENT)
   string(REGEX MATCH "version = \"([0-9.]+)\"" _ "${PYPROJECT_CONTENT}")
   set(FLEXSCANX_VERSION ${CMAKE_MATCH_1})
@@ -114,6 +117,14 @@ if (FLEXSCANX_BUILD_PYEXT)
           LIBRARY DESTINATION flexscanx
           ARCHIVE DESTINATION flexscanx
           RUNTIME DESTINATION flexscanx)
+  # A compiler driver can inject its own absolute rpath after CMake has
+  # computed the install rpath (e.g. conda-forge GCC specs). The extension
+  # links only system libraries. Strip loader paths from the installed ELF.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    install(CODE [[
+      file(RPATH_REMOVE FILE "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/flexscanx/$<TARGET_FILE_NAME:_core>")
+    ]])
+  endif()
 endif()
 
 # -----------------------------------------------------------------------------

@@ -30,7 +30,7 @@ def _sanitize_ratio_fields(cluster: dict[str, Any]) -> None:
     ``Rate_Ratio``/``Risk_Ratio`` are documented as ``float | None`` and their CIs
     as ``tuple | None``.  A legal but tiny denominator (a denormal ``expected``)
     makes the native ratio overflow to ``inf``, which is not strict-JSON encodable
-    and contradicts the ``None`` = degenerate convention (FXA-181).  The
+    and contradicts the ``None`` = degenerate convention.  The
     provenance sub-tree already follows this rule; the cluster body now does too.
     """
     for key in _RATIO_KEYS:
@@ -75,7 +75,7 @@ def _finalize_direction_result(
         # secondary KEEPS its own ``simcount_actual``: under
         # secondary_null="conditional" with mc_early_stop=True the native side stops
         # every secondary's null independently, so that per-cluster value is the
-        # only truthful denominator behind that cluster's pval (FXA-166/FXA-167);
+        # only truthful denominator behind that cluster's pval;
         # it is declared in types.ScanClusterDict and API_REFERENCE.md.
         result.pop("simcount_actual", None)
         result.setdefault("scan_settings", prov)
@@ -97,6 +97,17 @@ def _result_simcount_actual(result: dict[str, Any]) -> int | None:
     return None
 
 
+def _require_equal_completed_counts(counts: dict[str, int | None]) -> None:
+    """Raise when the parts of a BOTH result completed different MC counts.
+
+    The combined two-sided null is built replicate by replicate, so every part
+    must report the same count; one message for both call sites.
+    """
+    if len(set(counts.values())) > 1:
+        detail = ", ".join(f"{name}={value}" for name, value in counts.items())
+        raise RuntimeError(f"BOTH result has unequal completed MC counts: {detail}")
+
+
 def _pop_result_simcount_actual(result: dict[str, Any], *, requested_simcount: int) -> int:
     """Remove and return one series entry's completed MC count.
 
@@ -115,7 +126,7 @@ def _pop_result_simcount_actual(result: dict[str, Any], *, requested_simcount: i
         result.pop("simcount_actual", None)
         return actual
 
-    counts: list[int] = []
+    counts: dict[str, int] = {}
     for key in ("primary", "hot", "cold"):
         branch = result.get(key)
         if not isinstance(branch, dict):
@@ -126,17 +137,16 @@ def _pop_result_simcount_actual(result: dict[str, Any], *, requested_simcount: i
         if actual is None:
             raise RuntimeError(f"BOTH {key} result did not report simcount_actual")
         branch.pop("simcount_actual", None)
-        counts.append(actual)
-    if len(set(counts)) != 1:
-        raise RuntimeError(f"BOTH result has unequal completed MC counts: {counts}")
-    return counts[0]
+        counts[key] = actual
+    _require_equal_completed_counts(dict(counts))
+    return counts["primary"]
 
 
 def _combined_two_sided_null(
     res_hot: dict[str, Any], res_cold: dict[str, Any]
 ) -> np.ndarray | None:
     """Combine the two per-direction full-region null-max arrays into the
-    paper-correct two-sided null = per-replicate ``max(hot, cold)`` (MC-3).
+    paper-correct two-sided null = per-replicate ``max(hot, cold)``.
 
     Returns ``None`` when either sub-scan ran without Monte Carlo (no ``sim_max``):
     there is then no null to combine and the BOTH primary keeps its one-sided
@@ -195,6 +205,7 @@ def _build_both_result(
     res_cold: dict[str, Any],
     *,
     provenance: dict[str, Any],
+    secondary_p_stop: float | None = None,
 ) -> BothResultDict: ...
 
 
@@ -204,6 +215,7 @@ def _build_both_result(
     res_cold: dict[str, Any],
     *,
     provenance: None = None,
+    secondary_p_stop: float | None = None,
 ) -> SeriesEntryBothResultDict: ...
 
 
@@ -212,20 +224,26 @@ def _build_both_result(
     res_cold: dict[str, Any],
     *,
     provenance: dict[str, Any] | None = None,
+    secondary_p_stop: float | None = None,
 ) -> BothResultDict | SeriesEntryBothResultDict:
     """Build a standardized BOTH-result envelope from HOT and COLD outputs.
 
-    Per DEF-BOTH / DEF-MC-NULLMAX (Tango 2008, p.81) the two-sided statistic
+    Per Tango (2008, p.81) the two-sided statistic
     deletes the direction indicator, so the BOTH cluster is ranked against ONE
     combined two-sided null = per-replicate ``max(hot_max, cold_max)`` -- not the
     winning direction's one-sided null. flexscanx realises BOTH as an envelope of
     two one-sided sub-scans; when each carries its full-region null-max array
-    (``sim_max``), the envelope primary -- and its secondaries (which Phase 3/MC-6
-    already rank against their direction's full-region null) -- are re-ranked
-    against the element-wise max of the two (MC-3, Option A). Because
-    ``max(hot, cold) >=`` either one-sided max, the BOTH p-value becomes MORE
-    conservative: this is the correct two-sided test (DEF-BOTH), not a regression.
+    (``sim_max``), the envelope primary -- and its secondaries (already ranked against their
+    direction's full-region null) -- are re-ranked against the element-wise max
+    of the two. At a common observed threshold the envelope exceeds it on at
+    least as many draws as either direction. The losing direction uses its
+    own observed threshold when reporting its one-sided p-value.
     The per-direction one-sided p-values are retained under ``hot``/``cold``.
+
+    ``secondary_p_stop`` is applied to the envelope's secondaries after they are
+    re-ranked, so it uses the two-sided p-value each secondary reports.
+    The native stop compared one-sided values; a one-sided p never exceeds the
+    two-sided one, so the native stop cannot remove a secondary this one keeps.
     """
     hot_stats = (
         float(res_hot.get("stats", float("-inf"))) if isinstance(res_hot, dict) else float("-inf")
@@ -250,6 +268,14 @@ def _build_both_result(
         _rerank_cluster_against_null(primary, combined)
         for secondary in primary.get("secondaries") or []:
             _rerank_cluster_against_null(secondary, combined)
+        if secondary_p_stop is not None and primary.get("secondaries"):
+            kept: list[Any] = []
+            for secondary in primary["secondaries"]:
+                pval = secondary.get("pval") if isinstance(secondary, dict) else None
+                if pval is not None and not float(pval) <= float(secondary_p_stop):
+                    break  # same stop-at-first-failure rule as the native search
+                kept.append(secondary)
+            primary["secondaries"] = kept
     else:
         # Keep stable ownership even when Monte Carlo is disabled.  Public
         # ``primary``, ``hot`` and ``cold`` nodes must never alias solely because
@@ -272,11 +298,7 @@ def _build_both_result(
     if provenance is not None:
         actual_hot = _result_simcount_actual(res_hot)
         actual_cold = _result_simcount_actual(res_cold)
-        if actual_hot != actual_cold:
-            raise RuntimeError(
-                "BOTH result has unequal completed MC counts: "
-                f"HOT={actual_hot}, COLD={actual_cold}"
-            )
+        _require_equal_completed_counts({"hot": actual_hot, "cold": actual_cold})
         both_provenance = dict(provenance)
         if actual_hot is not None:
             both_provenance["simcount_actual"] = actual_hot

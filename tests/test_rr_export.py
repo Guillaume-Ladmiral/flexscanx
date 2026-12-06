@@ -6,6 +6,7 @@ values are correctly extracted and exported to summaries, DataFrames, and CSV.
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import flexscanx._core as core
 from flexscanx.summary import (
@@ -35,6 +36,10 @@ def test_poisson_rate_ratio_export():
     assert "RR" not in res
     rate_ratio = res["Rate_Ratio"]
     assert rate_ratio is not None and rate_ratio > 0.0
+    # The value itself (IA-35, tests B F17): cluster {1} has 10 of expected 5;
+    # outside, 8 of 15, so RR = (10/5)/(8/15) = 3.75.
+    assert res["area"] == [1]
+    assert rate_ratio == pytest.approx(3.75, rel=1e-12)
     assert res["Rate_Ratio_CI"] is None
 
     # Verify flatten_clusters extracts it as RR
@@ -72,6 +77,9 @@ def test_binomial_risk_ratio_export():
     assert "RR" not in res
     risk_ratio = res["Risk_Ratio"]
     assert risk_ratio is not None and risk_ratio > 0.0
+    # Cluster {1}: risk 8/10 inside, 6/30 outside, so RR = 0.8/0.2 = 4 (IA-35).
+    assert res["area"] == [1]
+    assert risk_ratio == pytest.approx(4.0, rel=1e-12)
     assert res["Risk_Ratio_CI"] is None
 
     # Verify flatten_clusters extracts it as RR
@@ -113,3 +121,4 @@ def test_rr_csv_export(tmp_path):
     df = pd.read_csv(csv_path)
     assert "RR" in df.columns
     assert df.iloc[0]["RR"] == rate_ratio
+    assert df.iloc[0]["RR"] == pytest.approx(3.75, rel=1e-12)

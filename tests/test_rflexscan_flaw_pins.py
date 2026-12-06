@@ -256,10 +256,11 @@ class TestGATE1_cold_midp_at_n:
             for k in range(1, n):
                 at_n = core.binomial_middle_p_lower(k, n, p)
                 assert at_n == pytest.approx(_binom_midp_lower(k, n, p), abs=1e-12)
-                if k >= 1:
-                    gap = 0.5 * (_binom_pmf(k, n, p) + _binom_pmf(k - 1, n, p))
-                    at_n_minus_1 = _binom_midp_lower(k - 1, n, p)
-                    assert abs(at_n - at_n_minus_1) == pytest.approx(gap, abs=1e-12)
+                # k >= 1 throughout range(1, n); the old `if k >= 1` was always true
+                # (IA-35, tests B F15).
+                gap = 0.5 * (_binom_pmf(k, n, p) + _binom_pmf(k - 1, n, p))
+                at_n_minus_1 = _binom_midp_lower(k - 1, n, p)
+                assert abs(at_n - at_n_minus_1) == pytest.approx(gap, abs=1e-12)
 
 
 class TestGATE2_pure_cold_center:
@@ -295,10 +296,10 @@ class TestGATE2_pure_cold_center:
         )
         detected = _areas(res)
         assert detected == [1, 2], "pure-cold blob must be the RESTRICTED COLD MLC"
-        # Every detected member is genuinely cold (observed < expected): there is no
-        # hot seed that rflexscan's HOT center gate could have latched onto.
-        for area_id in detected:
-            assert observed[area_id - 1] < expected[area_id - 1]
+        # The fixture makes every member genuinely cold (observed < expected), so
+        # there is no hot seed that rflexscan's HOT centre gate could latch onto.
+        # (A loop re-checking that fixture fact after the line above could not fail;
+        # removed, IA-35, tests B F15.)
 
     def test_both_cold_half_detects_pure_cold_cluster(self) -> None:
         coords, adjacency, observed, expected = self._pure_cold_data()
@@ -462,10 +463,36 @@ class TestMC4_binomial_null:
                 self._binomial_scan(rantype)
 
     def test_binomial_default_null_is_independent_binomial(self) -> None:
-        # The default (rantype=None) and the explicit BINOMIAL null both run.
-        for rantype in (None, "BINOMIAL"):
-            res = self._binomial_scan(rantype)
-            assert isinstance(res, dict) and "area" in res
+        # With simcount=0 no null was drawn, so this could not fail (IA-35, tests
+        # B F3).  Now the default (rantype=None) must record the BINOMIAL null and
+        # reproduce the explicit BINOMIAL run's Monte Carlo rank exactly, on data
+        # whose p-value is away from the 1/(B+1) floor.
+        def run(rantype: str | None) -> dict:
+            coords, adjacency = _chain(4)
+            return flx.scan(
+                coords=coords,
+                adjacency=adjacency,
+                observed=[2, 1, 4, 3],
+                population=[10.0] * 4,
+                model="BINOMIAL",
+                scanmethod="CIRCULAR",
+                clustertype="HOT",
+                clustersize=2,
+                K=3,
+                simcount=99,
+                seed=5,
+                n_jobs_centers=1,
+                rantype=rantype,
+            )
+
+        default, explicit = run(None), run("BINOMIAL")
+        assert default["scan_settings"]["rantype"] == "BINOMIAL"
+        assert 1 < default["rank"] < 100
+        assert (default["area"], default["rank"], default["pval"]) == (
+            explicit["area"],
+            explicit["rank"],
+            explicit["pval"],
+        )
 
 
 class TestNUM2_projected_coords:
@@ -640,7 +667,10 @@ class TestNUM3_large_N_and_clustersize:
                 n_jobs_centers=1,
             )
         assert math.isfinite(res["stats"]) and res["stats"] > 0.0
-        assert 20_001 in _areas(res)  # 1-based id of the planted centre
+        # 0-based 20000..20002 are 1-based 20001..20003, all beyond a 16-bit index;
+        # the whole planted blob is the cluster (IA-35, tests B F15: the comment
+        # called 20001 the centre, which is 20002, and only one area was checked).
+        assert _areas(res) == [20_001, 20_002, 20_003]
 
     def test_clustersize_is_validated_not_silently_truncated(self) -> None:
         coords, adjacency = _chain(4)
