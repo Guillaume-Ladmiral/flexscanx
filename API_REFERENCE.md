@@ -1,9 +1,9 @@
 # flexscanx API Reference
 
 <!-- BEGIN GENERATED: api_reference_release_metadata -->
-**Version**: 0.4.0<br>
+**Version**: 0.4.1<br>
 **Release**: 2026-12-07<br>
-**Status**: Release v0.4.0 — 2026-12-07; licensing decision D8 open
+**Status**: Release v0.4.1 — 2026-12-07; licensing decision D8 open
 <!-- END GENERATED: api_reference_release_metadata -->
 
 ---
@@ -1930,4 +1930,4 @@ for t in [0, 6, 11]:  # Start, middle, end
 
 ---
 
-**flexscanx v0.4.0** | MIT License | 2026
+**flexscanx v0.4.1** | MIT License | 2026

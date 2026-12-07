@@ -4,7 +4,7 @@ permissions:
   contents: read
 
 env:
-  TRAMINEX_REF: d391c3e4a149916c0c15bf6601d6f760af6286a8
+  TRAMINEX_REF: 31c0c841dde3a9bf13bc3dfb430cc76d7c3ad9ae
 
 on:
   push:

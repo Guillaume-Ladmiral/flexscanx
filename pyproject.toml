@@ -9,14 +9,21 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "flexscanx"
-version = "0.4.0"
+version = "0.4.1"
 description = "Flexible and circular spatial scan statistics with a C++17 core"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "PROJECT_FLEXSCANX" }]
 license = { text = "MIT" }
+# The Python versions whose full test suites have passed (measured 2026-12-07). The floor stays 3.10: the suite
+# cannot run there, because its parity tests need traminex, which requires 3.11; compiled wheels are built for
+# 3.10 to 3.15 (docs/DEVELOPER_GUIDE.md, "Portable compiled wheels").
 classifiers = [
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Programming Language :: C++",
 ]
 dependencies = [
@@ -65,7 +72,7 @@ all = [
 [tool.flexscanx]
 # Test provenance only: this is the exact traminex revision exercised by the
 # B1-B5 parity suite, not a runtime dependency or a replacement for versioning.
-traminex-tested-commit = "d391c3e4a149916c0c15bf6601d6f760af6286a8"
+traminex-tested-commit = "31c0c841dde3a9bf13bc3dfb430cc76d7c3ad9ae"
 
 [tool.scikit-build]
 build-dir = "build/{wheel_tag}"
@@ -82,6 +89,22 @@ wheel.exclude = [
   "examples/**",
 ]
 cmake.version = ">=3.18"
+
+# The portable compiled wheels: `cibuildwheel --platform linux` builds in a manylinux_2_28 container, one wheel per
+# CPython below, each repaired by auditwheel (docs/DEVELOPER_GUIDE.md, "Portable compiled wheels"). The test step
+# installs each wheel in a fresh environment and loads the compiled core (`flexscanx._core` raises ImportError when
+# it cannot load, where `core_version()` would print "unavailable").
+[tool.cibuildwheel]
+build = [
+  "cp310-manylinux_x86_64",
+  "cp311-manylinux_x86_64",
+  "cp312-manylinux_x86_64",
+  "cp313-manylinux_x86_64",
+  "cp314-manylinux_x86_64",
+  "cp315-manylinux_x86_64",
+]
+manylinux-x86_64-image = "manylinux_2_28"
+test-command = "python -c \"import flexscanx as flx; print('core:', flx.core_version(), flx._core.__file__)\""
 
 [tool.black]
 line-length = 100
@@ -373,7 +396,7 @@ addopts = "-p no:cacheprovider"
 testpaths = ["tests"]
 
 [tool.flexscanx.docs]
-status = "Release v0.4.0 — 2026-12-07; licensing decision D8 open"
+status = "Release v0.4.1 — 2026-12-07; licensing decision D8 open"
 doc_year = 2026
 release_date = "2026-12-07"
 last_updated = "2026-12-07"

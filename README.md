@@ -3,7 +3,7 @@
 **Flexible and circular spatial scan statistics with a high-performance C++17 core**
 
 <!-- BEGIN GENERATED: readme_release_metadata -->
-Version 0.4.0 | Release 2026-12-07 | Release v0.4.0 — 2026-12-07; licensing decision D8 open
+Version 0.4.1 | Release 2026-12-07 | Release v0.4.1 — 2026-12-07; licensing decision D8 open
 <!-- END GENERATED: readme_release_metadata -->
 
 `flexscanx` is a Python package for flexible and circular spatial scan statistics with
@@ -33,7 +33,7 @@ time-series workflows, and downstream summary/plotting helpers.
 ### Tested traminex parity revision
 
 The `sequence/` parity suite is tested against traminex commit
-`d391c3e4a149916c0c15bf6601d6f760af6286a8`, the traminex 0.3.0 release. This is test provenance only:
+`31c0c841dde3a9bf13bc3dfb430cc76d7c3ad9ae`, the traminex 0.3.1 release. This is test provenance only:
 traminex remains absent from Flexscanx's runtime dependencies and Flexscanx
 continues to install and run standalone. The exact commit matters because a
 version label does not identify behaviour: traminex once changed contracts for
@@ -60,16 +60,23 @@ FLEXSCANX_PARITY_STRICT=1 pytest -q \
 
 flexscanx is not on PyPI. Each release is published on the project's GitHub
 [releases page](https://github.com/Guillaume-Ladmiral/flexscanx/releases), with
-its packages and a `SHA256SUMS` file. The compiled wheel is built for Linux
-x86-64 and CPython 3.12; pip takes NumPy, pandas and SciPy from PyPI:
+its packages and a `SHA256SUMS` file. The compiled wheels are built for Linux
+x86-64 with glibc 2.24 or newer, one for each CPython version from 3.10 to
+3.15; pip takes NumPy, pandas and SciPy from PyPI. For Python 3.12:
 
 ```bash
-python -m pip install https://github.com/Guillaume-Ladmiral/flexscanx/releases/download/v0.4.0/flexscanx-0.4.0-cp312-cp312-linux_x86_64.whl
-python -c "import flexscanx as flx; print('core:', flx.core_version())"
+python -m pip install https://github.com/Guillaume-Ladmiral/flexscanx/releases/download/v0.4.1/flexscanx-0.4.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
+python -c "import flexscanx as flx; v = flx.core_version(); print('core:', v); assert v != 'unavailable'"
 ```
 
-On another platform or Python version (3.10 or newer), install the source
-package `flexscanx-0.4.0.tar.gz` from the same release instead; pip then compiles
+For another version, replace both `cp312` with `cp310`, `cp311`, `cp313`, `cp314`
+or `cp315`; `python --version` shows yours. The check prints `core: 0.4.1-core`;
+if the compiled core cannot load, `core_version()` returns `unavailable` and the
+check stops with an error. flexscanx's full test suite has passed with Python
+3.11, 3.12, 3.13 and 3.14 (measured 2026-12-07).
+
+On another platform, install the source
+package `flexscanx-0.4.1.tar.gz` from the same release instead; pip then compiles
 the C++17 core, which needs a C++17 compiler. Optional features come as extras
 (`plot`, `geo`, `jit`, `knn`, `all`); to add one, put its name before the
 address, for example `python -m pip install "flexscanx[plot] @ <wheel address>"`.

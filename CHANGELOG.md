@@ -1,10 +1,28 @@
 # Changelog
 
-> The package version is `[project].version` in `pyproject.toml` (currently **0.4.0**), mirrored
+> The package version is `[project].version` in `pyproject.toml` (currently **0.4.1**), mirrored
 > by `flexscanx.__version__`. Each entry summarises the user-visible changes of a release; the
 > commit history holds the detail.
 
 ## Unreleased
+
+## v0.4.1 — 2026-12-07
+
+Patch release (owner-approved brief of 2026-12-07 on portable wheels). The functions and their results are those
+of 0.4.0; the compiled wheels now load on older Linux systems, and the parity tests pin the traminex 0.3.1
+release.
+
+- **Portable compiled wheels.** `[tool.cibuildwheel]` in `pyproject.toml` builds one wheel per CPython version,
+  3.10 to 3.15, in a `manylinux_2_28` container, each repaired by `auditwheel` and its core loaded in a fresh
+  environment (`docs/DEVELOPER_GUIDE.md`). The 0.4.0 wheel (`linux_x86_64`, built on Ubuntu 24.04) needed
+  glibc 2.34 and `GLIBCXX_3.4.32`; its compiled core did not load on Debian 11, Debian 12 or AlmaLinux 8.
+- **README install check.** It now stops with an error when the compiled core cannot load; before, it printed
+  `core: unavailable` and succeeded.
+- **Tested Python versions.** The full suite passed with Python 3.11, 3.12, 3.13 and 3.14; the classifiers name
+  them. The floor stays 3.10, where the suite cannot run because its parity tests need traminex (3.11 or
+  later).
+- Advance the test-time traminex pin to `31c0c841dde3a9bf13bc3dfb430cc76d7c3ad9ae`, the traminex 0.3.1
+  release; it changes two files of `traminex/distances/` (cached Numba kernels, same results).
 
 ## v0.4.0 — 2026-12-07
 

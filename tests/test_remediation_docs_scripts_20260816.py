@@ -42,7 +42,7 @@ def test_changelog_marks_the_mypy_scope_and_visit_once_claims_as_corrected():
     assert "visit-once" not in changelog.lower()
     assert "exactly once" not in changelog
     assert "mypy" not in changelog or "release-sanity contract set" in changelog
-    for release in ("v0.0.1", "v0.0.2", "v0.3.0", "v0.3.1", "v0.3.2", "v0.3.3", "v0.4.0"):
+    for release in ("v0.0.1", "v0.0.2", "v0.3.0", "v0.3.1", "v0.3.2", "v0.3.3", "v0.4.0", "v0.4.1"):
         assert f"## {release} — " in changelog
 
 
